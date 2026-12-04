@@ -1,4 +1,35 @@
 {
-  "updated": "2026-11-27T15:47:16.316760+00:00",
-  "events": []
+  "updated": "2026-12-02T09:42:55.292783+00:00",
+  "events": [
+    {
+      "time": "2026-12-04T08:30:00-05:00",
+      "title": "Employment Change",
+      "impact": "high",
+      "currency": "CAD"
+    },
+    {
+      "time": "2026-12-04T08:30:00-05:00",
+      "title": "Unemployment Rate",
+      "impact": "high",
+      "currency": "CAD"
+    },
+    {
+      "time": "2026-12-04T08:30:00-05:00",
+      "title": "Average Hourly Earnings m/m",
+      "impact": "high",
+      "currency": "USD"
+    },
+    {
+      "time": "2026-12-04T08:30:00-05:00",
+      "title": "Non-Farm Employment Change",
+      "impact": "high",
+      "currency": "USD"
+    },
+    {
+      "time": "2026-12-04T08:30:00-05:00",
+      "title": "Unemployment Rate",
+      "impact": "high",
+      "currency": "USD"
+    }
+  ]
 }
