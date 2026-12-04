@@ -48,7 +48,7 @@ const oanda = async (i, g) => {
   const j = await J(`https://${h}.oanda.com/v3/instruments/${i}/candles?granularity=${g}&count=300&price=MBA`, {
     headers: { Authorization: "Bearer " + TOK }
   });
-  return j.candles.map(c => ({
+  return j.candles.filter(c => c.complete === true).map(c => ({
     time: Date.parse(c.time) / 1000,
     open: +Number(c.mid.o).toFixed(5), high: +Number(c.mid.h).toFixed(5), low: +Number(c.mid.l).toFixed(5), close: +Number(c.mid.c).toFixed(5),
     bidOpen: c.bid ? +Number(c.bid.o).toFixed(5) : undefined, bidHigh: c.bid ? +Number(c.bid.h).toFixed(5) : undefined, bidLow: c.bid ? +Number(c.bid.l).toFixed(5) : undefined, bidClose: c.bid ? +Number(c.bid.c).toFixed(5) : undefined,
@@ -181,11 +181,17 @@ function isOpen(id) {
 function openSig(id, side, entry, mode, now, extra) {
   const e = extra || {};
   const risk = (e.sl != null && entry != null) ? Math.abs(entry - e.sl) : null;
-  const tp1 = mode === 'range' ? (e.tp != null ? e.tp : (risk != null ? (side === "LONG" ? entry + 1.5 * risk : entry - 1.5 * risk) : null)) : null;
+  const suppliedOneR = Number(e.oneR);
+  const hasOneR = Number.isFinite(suppliedOneR) && suppliedOneR > 0;
+  const tp1 = mode === 'range'
+    ? (hasOneR
+        ? (side === "LONG" ? entry + 2.0 * suppliedOneR : entry - 2.0 * suppliedOneR)
+        : (e.tp != null ? e.tp : (risk != null ? (side === "LONG" ? entry + 1.5 * risk : entry - 1.5 * risk) : null)))
+    : null;
   STATE.active[id] = { side, entry, mode, time: now, sl: e.sl, tp: tp1, d: e.d,
     bt: (e.bt != null ? e.bt + 300 : now), policyVersion: 3,
     atr: e.atr, signalClose: entry,
-    policyOpts: { ...(e.policyOpts || {}), trailingAtrMult: (e.policyOpts && e.policyOpts.trailingAtrMult) || 1.2, trailAfterR: 1.0 },
+    policyOpts: { ...(e.policyOpts || {}) },
     currentSl: e.sl, currentR: 0, tp1Hit: false };
 }
 function calcR(side, entry, sl, exitPx) {
@@ -205,27 +211,20 @@ function normalizeActiveTrade(a) {
   } else if (a.policyVersion < 3) {
     const risk = Number.isFinite(a.entry) && Number.isFinite(a.sl) ? Math.abs(a.entry - a.sl) : 0;
     const inferredTpR = a.mode === 'range' && risk > 0 && Number.isFinite(a.tp) ? Math.abs(a.tp - a.entry) / risk : 1.5;
-    a.policyOpts = { ...(a.policyOpts || {}), rangeTpMult: inferredTpR, trailingAtrMult: 1.2 };
+    a.policyOpts = { ...(a.policyOpts || {}), rangeTpMult: inferredTpR };
     a.policyVersion = 3;
   }
 }
 function activeMaxHoldSec(a) {
   return (a && a.mode !== 'range' && Number(a.peakFav || 0) >= 1.0) ? 18 * 3600 : MAX_HOLD_SEC;
 }
-function updateTrailingState(a, bars) {
-  if (!a || !bars || !bars.length) return;
-  normalizeActiveTrade(a);
-  const state = TradePolicy.resolveTrade({
-    side: a.side, entry: a.entry, sl: a.sl, mode: a.mode,
-    bars, startTime: a.bt || a.time, maxHoldSec: activeMaxHoldSec(a), opts: a.policyOpts || {},
-    now: bars[bars.length - 1].time
-  });
-  if (state.status === "open") {
-    a.currentSl = state.currentSl;
-    a.tp1Hit = state.tp1Hit;
-    a.currentR = +Number(state.currentR || 0).toFixed(2);
-    a.peakFav = Number(state.peakFav || 0);
-  }
+function updateTrailingState(a, state) {
+  if (!a || !state || state.status !== "open") return;
+  a.currentSl = state.currentSl;
+  a.currentR = Number.isFinite(Number(state.currentR))
+    ? +Number(state.currentR).toFixed(2)
+    : a.currentR;
+  a.peakFav = Number(state.peakFav || 0);
 }
 
 function resolveFromBars(a, bars, now) {
@@ -235,7 +234,7 @@ function resolveFromBars(a, bars, now) {
     side: a.side, entry: a.entry, sl: a.sl, mode: a.mode,
     bars, startTime: a.bt || a.time, maxHoldSec: activeMaxHoldSec(a), opts: a.policyOpts || {}, now
   });
-  if (state.status !== "closed") return null;
+  if (state.status === "invalid") return null;
   return state;
 }
 
@@ -268,13 +267,13 @@ function touchActives(now, barMap, history) {
   for (const id of Object.keys(STATE.active)) {
     const a = STATE.active[id];
     const bars = barMap && barMap[id];
-    const hit = resolveFromBars(a, bars, now);
-    if (hit) {
-      applyOutcomeToHistory(history, id, a.side, day, hit, now);
+    const state = resolveFromBars(a, bars, now);
+    if (state && state.status === "closed") {
+      applyOutcomeToHistory(history, id, a.side, day, state, now);
       delete STATE.sent[id + "|" + a.side];
       delete STATE.active[id];
-    } else {
-      updateTrailingState(a, bars);
+    } else if (state && state.status === "open") {
+      updateTrailingState(a, state);
     }
   }
 }
@@ -379,7 +378,7 @@ async function once(now) {
         let useMode = pickModeByAdx(probe.adx);
         if (!modes.includes(useMode)) useMode = modes[0];
 
-        const opts = { ...preset, mode: useMode, m15: F15, h1: FH1, h1Strict: STRICT, rsi: RSI_ON, rsiL: preset.rangeRsiL ?? (process.env.RSI_L ? RSI_L : (preset.rsiL ?? RSI_L)), rsiS: preset.rangeRsiS ?? (process.env.RSI_S ? RSI_S : (preset.rsiS ?? RSI_S)), adx: true, pa: false, sessionFilter: useMode === "range" ? (preset.session !== false) : !!preset.session, signalIntervalSec: 300, trailingAtrMult: 1.2 };
+        const opts = { ...preset, mode: useMode, m15: F15, h1: FH1, h1Strict: STRICT, rsi: RSI_ON, rsiL: preset.rangeRsiL ?? (process.env.RSI_L ? RSI_L : (preset.rsiL ?? RSI_L)), rsiS: preset.rangeRsiS ?? (process.env.RSI_S ? RSI_S : (preset.rsiS ?? RSI_S)), adx: true, pa: false, sessionFilter: useMode === "range" ? (preset.session !== false) : !!preset.session, signalIntervalSec: 300 };
         const r = evaluate(u[0], a, m15, h, opts, now);
 
         const blocked = r.side && isOpen(u[0]);
@@ -387,7 +386,7 @@ async function once(now) {
 
         if (r.side) {
           allRows.push({
-            id: u[0], side: emitSide, entry: r.entry, sl: r.sl, rsi: r.rsi, atr: r.atr, tp: r.tp, tp1R: r.tp1R, d: u[3], mkt: mktOf(u),
+            id: u[0], side: emitSide, entry: r.entry, sl: r.sl, rsi: r.rsi, atr: r.atr, tp: r.tp, tp1R: r.tp1R, oneR: r.oneR, d: u[3], mkt: mktOf(u),
             pass: r.pass || 0, total: r.total || 7, bt: bt, mode: useMode, u: u, src: dataSrc,
             a: packCandles(a), _fullBars: a.slice(-210), m15: packCandles(m15), h: packCandles(h), checks: r.checks || [], 
             fail: blocked ? "سیگنال باز قبلی هنوز بسته نشده" : undefined
@@ -427,7 +426,14 @@ async function once(now) {
 
   try {
     const oandaBars = await fetchOandaBarsForActive(STATE.active);
-    Object.keys(oandaBars).forEach(id => { barMap[id] = oandaBars[id]; barMap[id]._src = "oanda"; });
+    Object.keys(oandaBars).forEach(id => {
+      const current = barMap[id] || [];
+      const incoming = oandaBars[id];
+      if (incoming && incoming.length > current.length) {
+        barMap[id] = incoming;
+        barMap[id]._src = "oanda";
+      }
+    });
   } catch (e) {}
   
   touchActives(now, barMap, history);
@@ -547,6 +553,14 @@ async function once(now) {
     const histKey = row._histKey || (row.id + "|" + row.side + "|" + dayKey(now));
     if (STATE.sent[lockKey] || STATE.sent[histKey] || isOpen(row.id)) { row._pendingNotify = false; continue; }
     
+    const liveOneR = Number(row.oneR);
+    if (!Number.isFinite(liveOneR) || liveOneR <= 0) {
+      row.side = null;
+      row._pendingNotify = false;
+      row.fail = "رد سیگنال: مقدار oneR معتبر از موتور دریافت نشد";
+      continue;
+    }
+
     STATE.sent[lockKey] = now; STATE.sent[histKey] = now;
     const rowPreset = getPreset(row.id);
     const barList = barMap[row.id] || [];
@@ -566,7 +580,7 @@ async function once(now) {
             continue;
         }
     row.entry = execEntry; row.sl = execSl; row._spreadR = spreadR;
-    openSig(row.id, row.side, execEntry, row.mode, now, { sl: execSl, tp: row.tp, d: row.d, bt: row.bt, atr: row.atr, policyOpts: { rangeTpMult: Number(row.tp1R) || Number(rowPreset.rangeTpMult) || 1.5, trailingAtrMult: 1.2 } });
+    openSig(row.id, row.side, execEntry, row.mode, now, { sl: execSl, tp: row.tp, d: row.d, bt: row.bt, atr: row.atr, oneR: liveOneR, policyOpts: { oneR: liveOneR, rangeTpMult: 2.0 } });
     
     const checksData = row._checks || [];
     if (!history.some(h => h.id === row.id && h.side === row.side && (!Number.isFinite(Number(h.exit)) || dayKey(h.time) === dayKey(now)))) {
@@ -581,7 +595,7 @@ async function once(now) {
     const sent = await tg(
       "🌐 [پس‌زمینه] " + (L ? "🟢 LONG " : "🔴 SHORT ") + row.id + "\n" + modeName +
       "\nEntry " + fd(row.entry, row.d) + " | SL " + fd(row.sl, row.d) +
-      "\nRSI " + fd(row.rsi, 1) + " | کندل " + ageMin + " دقیقه پیش\nخروج: " + (row.mode === "range" ? `حد سود ${fd(row.tp1R, 1)}R یا SL` : "بدون TP ثابت | تریل بعد +1R (1.2 ATR) یا واگرایی RSI"),
+      "\nRSI " + fd(row.rsi, 1) + " | کندل " + ageMin + " دقیقه پیش\nخروج: " + (row.mode === "range" ? `حد سود ${fd(row.tp1R, 1)}R یا SL` : "بدون TP ثابت | خروج با واگرایی RSI"),
       TH_SIG
     );
     

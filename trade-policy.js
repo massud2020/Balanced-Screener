@@ -1,6 +1,30 @@
 // trade-policy.js — deterministic exit policy with real Bid/Ask spread support.
 const TradePolicy = (() => {
-    function calcRSI(closes, period = 14) {
+
+function calcEMA(vals, period) {
+  const out = new Array(vals.length).fill(null);
+  if (!Array.isArray(vals) || !vals.length || period <= 0) return out;
+  const k = 2 / (period + 1);
+  let ema = null;
+  for (let i = 0; i < vals.length; i++) {
+    const v = Number(vals[i]);
+    if (!Number.isFinite(v)) continue;
+    ema = ema === null ? v : (v - ema) * k + ema;
+    out[i] = ema;
+  }
+  return out;
+}
+
+function parseChandelierMult(modeStr, opts = {}) {
+  if (Number.isFinite(Number(opts.chandelierMult)) && Number(opts.chandelierMult) > 0) {
+    return Number(opts.chandelierMult);
+  }
+  const m = String(modeStr || "").match(/^CHANDELIER_(\d+(?:_\d+)?)$/i);
+  if (!m) return null;
+  return Number(m[1].replace("_", "."));
+}
+
+function calcRSI(closes, period = 14) {
         const out = new Array(closes.length).fill(null);
         if (closes.length <= period) return out;
         let avgGain = 0, avgLoss = 0;
@@ -46,54 +70,229 @@ const TradePolicy = (() => {
         return out;
     }
 
-    function checkDivergence(bars, rsiArr, isLong, lookback = 15) {
-        const len = bars.length;
-        if (len < lookback + 2) return false;
-        const start = len - lookback;
+    function checkDivergence(bars, rsiArr, isLong, lookback = 15, minPivotTime = null, closedLength = bars.length) {
+        if (!Array.isArray(bars) || !Array.isArray(rsiArr)) return false;
+        const len = Math.min(closedLength, bars.length, rsiArr.length);
+        if (!Number.isInteger(len) || len < 5) return false;
+
+        // A pivot requires two candles on each side.
+        // The second right-side candle must already be fully closed.
+        const start = Math.max(2, len - lookback);
         const peaks = [], troughs = [];
-        for (let i = start + 1; i < len - 1; i++) {
-            if (bars[i].high > bars[i - 1].high && bars[i].high > bars[i + 1].high) peaks.push(i);
-            if (bars[i].low < bars[i - 1].low && bars[i].low < bars[i + 1].low) troughs.push(i);
+
+        for (let i = start; i <= len - 3; i++) {
+            // Pre-entry bars remain available for RSI warm-up,
+            // but a pivot's central candle must form after entry.
+            const pivotAfterEntry =
+                minPivotTime == null ||
+                !Number.isFinite(Number(minPivotTime)) ||
+                Number(bars[i].time) > Number(minPivotTime);
+
+            if (
+                pivotAfterEntry &&
+                bars[i].high > bars[i - 1].high &&
+                bars[i].high > bars[i - 2].high &&
+                bars[i].high > bars[i + 1].high &&
+                bars[i].high > bars[i + 2].high
+            ) peaks.push(i);
+
+            if (
+                pivotAfterEntry &&
+                bars[i].low < bars[i - 1].low &&
+                bars[i].low < bars[i - 2].low &&
+                bars[i].low < bars[i + 1].low &&
+                bars[i].low < bars[i + 2].low
+            ) troughs.push(i);
         }
+
         if (isLong && peaks.length >= 2) {
-            const p1 = peaks[peaks.length - 2], p2 = peaks[peaks.length - 1];
-            if (Number.isFinite(rsiArr[p1]) && Number.isFinite(rsiArr[p2]) && bars[p2].high > bars[p1].high && rsiArr[p2] < rsiArr[p1] && rsiArr[p1] > 65) return true;
+            const p1 = peaks[peaks.length - 2];
+            const p2 = peaks[peaks.length - 1];
+
+            if (
+                Number.isFinite(rsiArr[p1]) &&
+                Number.isFinite(rsiArr[p2]) &&
+                bars[p2].high > bars[p1].high &&
+                rsiArr[p2] < rsiArr[p1] &&
+                rsiArr[p1] > 65
+            ) return true;
         }
+
         if (!isLong && troughs.length >= 2) {
-            const t1 = troughs[troughs.length - 2], t2 = troughs[troughs.length - 1];
-            if (Number.isFinite(rsiArr[t1]) && Number.isFinite(rsiArr[t2]) && bars[t2].low < bars[t1].low && rsiArr[t2] > rsiArr[t1] && rsiArr[t1] < 35) return true;
+            const t1 = troughs[troughs.length - 2];
+            const t2 = troughs[troughs.length - 1];
+
+            if (
+                Number.isFinite(rsiArr[t1]) &&
+                Number.isFinite(rsiArr[t2]) &&
+                bars[t2].low < bars[t1].low &&
+                rsiArr[t2] > rsiArr[t1] &&
+                rsiArr[t1] < 35
+            ) return true;
         }
+
         return false;
     }
 
     function resolveTrade({ side, entry, sl, mode, bars, startTime = 0, maxHoldSec, opts = {} }) {
-        if (!Array.isArray(bars) || bars.length === 0) return { status: 'open', currentSl: sl };
-        if (!Number.isFinite(Number(entry)) || !Number.isFinite(Number(sl)) || Number(entry) === Number(sl)) {
-            return { status: 'invalid', reason: 'invalid_entry_or_stop' };
+        if (side !== "LONG" && side !== "SHORT") {
+            return { status: "invalid", reason: "invalid_side" };
         }
+
+        const numericEntry = Number(entry);
+        const numericSl = Number(sl);
+
+        if (!Number.isFinite(numericEntry) || !Number.isFinite(numericSl) || numericEntry === numericSl) {
+            return { status: "invalid", reason: "invalid_entry_or_stop" };
+        }
+
+        if ((side === "LONG" && numericSl >= numericEntry) ||
+            (side === "SHORT" && numericSl <= numericEntry)) {
+            return { status: "invalid", reason: "invalid_stop_direction" };
+        }
+
+        entry = numericEntry;
+        sl = numericSl;
+
+        if (!Array.isArray(bars) || bars.length === 0) {
+            return { status: "open", currentSl: sl };
+        }
+
+        const normalizedBars = [];
+
+        for (const raw of bars) {
+            if (!raw) continue;
+
+            const time = Number(raw.time);
+            const open = Number(raw.open == null ? raw.close : raw.open);
+            const high = Number(raw.high);
+            const low = Number(raw.low);
+            const close = Number(raw.close);
+
+            if (![time, open, high, low, close].every(Number.isFinite)) continue;
+
+            if (high < low || open < low || open > high || close < low || close > high) {
+                continue;
+            }
+
+            const quoteFields = [
+                "bidOpen", "bidHigh", "bidLow", "bidClose",
+                "askOpen", "askHigh", "askLow", "askClose"
+            ];
+
+            let quoteValid = true;
+
+            for (const field of quoteFields) {
+                if (raw[field] != null && !Number.isFinite(Number(raw[field]))) {
+                    quoteValid = false;
+                    break;
+                }
+            }
+
+            if (!quoteValid) continue;
+
+            for (const prefix of ["bid", "ask"]) {
+                const qOpen = raw[prefix + "Open"];
+                const qHigh = raw[prefix + "High"];
+                const qLow = raw[prefix + "Low"];
+                const qClose = raw[prefix + "Close"];
+
+                if ([qOpen, qHigh, qLow, qClose].every(v => v != null)) {
+                    const qo = Number(qOpen);
+                    const qh = Number(qHigh);
+                    const ql = Number(qLow);
+                    const qc = Number(qClose);
+
+                    if (qh < ql || qo < ql || qo > qh || qc < ql || qc > qh) {
+                        quoteValid = false;
+                        break;
+                    }
+                }
+            }
+
+            if (!quoteValid) continue;
+
+            for (const field of ["Open", "High", "Low", "Close"]) {
+                const bid = raw["bid" + field];
+                const ask = raw["ask" + field];
+
+                if (bid != null && ask != null && Number(bid) > Number(ask)) {
+                    quoteValid = false;
+                    break;
+                }
+            }
+
+            if (!quoteValid) continue;
+
+            const normalized = { ...raw, time, open, high, low, close };
+
+            for (const field of quoteFields) {
+                if (raw[field] != null) normalized[field] = Number(raw[field]);
+            }
+
+            normalizedBars.push(normalized);
+        }
+
+        if (normalizedBars.length === 0) {
+            return { status: "invalid", reason: "invalid_bars" };
+        }
+
+        bars = normalizedBars;
+
         const isLong = side === 'LONG';
+    const trendExitEnabled = mode === 'trend' || mode === 'pattern';
         const risk = Math.abs(entry - sl);
+        const configuredOneR = Number(opts.oneR);
+        const oneR = Number.isFinite(configuredOneR) && configuredOneR > 0 ? configuredOneR : risk;
         const period = Math.max(2, Math.floor(Number(opts.atrPeriod) || 14));
         const closes = bars.map(b => b.close);
         const rsiArr = calcRSI(closes, 14);
         const atrArr = calcAtrSeries(bars, period, opts.initialAtr, opts.previousClose);
         let currentSl = sl;
-        const maxHold = Number(maxHoldSec) > 0 ? Number(maxHoldSec) : 24 * 3600;
-        const rangeTpMult = Number(opts.rangeTpMult) > 0 ? Number(opts.rangeTpMult) : 1.5;
-        const rangeTp = isLong ? entry + risk * rangeTpMult : entry - risk * rangeTpMult;
+        const maxHold = Number(maxHoldSec) > 0 ? Number(maxHoldSec) : 6 * 3600;
+        const timeTarget =
+            (Number.isFinite(Number(startTime)) ? Number(startTime) : 0) + maxHold;
+        const rangeTpMult = Number(opts.rangeTpMult) > 0 ? Number(opts.rangeTpMult) : 2.0;
+        const rangeTp = isLong ? entry + oneR * rangeTpMult : entry - oneR * rangeTpMult;
         const beAtR = Number(opts.beAtR) > 0 ? Number(opts.beAtR) : 1.0;
-    const maxLossR = Number(opts.maxLossR) > 0 ? Number(opts.maxLossR) : 2.0;
-    const capClosed = (res) => {
-      if (!res || res.status !== 'closed' || !Number.isFinite(res.R)) return res;
-      if (res.R < -maxLossR) {
-        const cappedExit = isLong ? entry - risk * maxLossR : entry + risk * maxLossR;
-        return { ...res, exit: cappedExit, R: -maxLossR, gapCapped: true };
-      }
-      return res;
-    };
-    let peakFav = 0;
+        let peakFav = 0;
+        let currentR = 0;
+    const rawExitMode = opts.exitMode ?? opts.exitMethod;
+    let exitMode = rawExitMode == null || String(rawExitMode).trim() === ""
+      ? "RSI_DIV"
+      : String(rawExitMode).trim().toUpperCase();
 
+    if (exitMode.startsWith("CHANDELIER_")) {
+      // Preserve support for the legacy CHANDELIER_2_5 naming form.
+      const legacyMode = exitMode;
+      exitMode = "CHANDELIER";
+      if (opts.chandelierMult == null) {
+        opts = { ...opts, chandelierMult: parseChandelierMult(legacyMode, {}) };
+      }
+    }
+
+    if (!["EMA21", "EMA50", "RSI_DIV", "CHANDELIER"].includes(exitMode)) {
+      return { status: "invalid", reason: "unsupported_exit_mode", exitMode };
+    }
+
+    const chandMult = parseChandelierMult(exitMode, opts);
+    if (exitMode === "CHANDELIER" &&
+        (!Number.isFinite(chandMult) || chandMult <= 0)) {
+      return { status: "invalid", reason: "invalid_chandelier_multiplier" };
+    }
+
+    const ema21Arr = calcEMA(closes, 21);
+    const ema50Arr = calcEMA(closes, 50);
+    const atr22Arr = calcAtrSeries(
+      bars,
+      Number(opts.chandelierAtrPeriod) === 22 ? 22 : 22,
+      opts.initialAtr,
+      opts.previousClose
+    );
+    let chandLine = null;
     let movedToBE = false;
+    let entrySeen = false;
+
     for (let i = 0; i < bars.length; i++) {
       const bar = bars[i];
       if (!bar || bar.time < startTime) continue;
@@ -109,41 +308,180 @@ const TradePolicy = (() => {
       const askLow = Number.isFinite(bar.askLow) ? bar.askLow : bar.low;
       const askClose = Number.isFinite(bar.askClose) ? bar.askClose : bar.close;
 
+      // At the TIME boundary, SL has priority if the first executable
+      // open is already beyond the stop. Otherwise TIME exits at that open.
+      // OHLC bars cannot reconstruct an exact intrabar execution price.
+      if (bar.time >= timeTarget) {
+        const exitPrice = isLong ? bidOpen : askOpen;
+        const crossedStopAtOpen = isLong
+          ? exitPrice <= currentSl
+          : exitPrice >= currentSl;
+
+        if (crossedStopAtOpen) {
+          const rVal = isLong
+            ? (exitPrice - entry) / oneR
+            : (entry - exitPrice) / oneR;
+
+          return {
+            status: 'closed',
+            why: movedToBE ? 'BE' : 'SL',
+            exit: exitPrice,
+            closeTime: bar.time,
+            R: rVal,
+            peakFav,
+          };
+        }
+
+        const rVal = isLong
+          ? (exitPrice - entry) / oneR
+          : (entry - exitPrice) / oneR;
+
+        return {
+          status: 'closed',
+          why: 'TIME',
+          exit: exitPrice,
+          closeTime: bar.time,
+          R: rVal,
+          peakFav,
+        };
+      }
+
+      // Trend exit on confirmed RSI divergence from previous closed candle(s), at first available real price
+      if (trendExitEnabled && entrySeen && i >= 1) {
+        const prevIdx = i - 1;
+        const prevCloseRef = isLong
+          ? (Number.isFinite(bars[prevIdx].bidClose) ? bars[prevIdx].bidClose : bars[prevIdx].close)
+          : (Number.isFinite(bars[prevIdx].askClose) ? bars[prevIdx].askClose : bars[prevIdx].close);
+        const nextRealOpen = isLong ? bidOpen : askOpen;
+
+        if (exitMode === "EMA21" || exitMode === "EMA50") {
+          const emaArr = exitMode === "EMA21" ? ema21Arr : ema50Arr;
+          const ev = emaArr[prevIdx];
+          if (Number.isFinite(ev) && ((isLong && prevCloseRef < ev) || (!isLong && prevCloseRef > ev))) {
+            const rVal = isLong ? (nextRealOpen - entry) / oneR : (entry - nextRealOpen) / oneR;
+            return { status: "closed", why: exitMode, exit: nextRealOpen, closeTime: bar.time, R: rVal, peakFav };
+          }
+        } else if (exitMode === "CHANDELIER" && i >= 22) {
+          let hi22 = -Infinity, lo22 = Infinity;
+          for (let j = Math.max(0, prevIdx - 21); j <= prevIdx; j++) {
+            const h = Number.isFinite(bars[j].high) ? bars[j].high : -Infinity;
+            const l = Number.isFinite(bars[j].low) ? bars[j].low : Infinity;
+            if (h > hi22) hi22 = h;
+            if (l < lo22) lo22 = l;
+          }
+          const a22 = atr22Arr[prevIdx];
+          if (Number.isFinite(a22) && Number.isFinite(hi22) && Number.isFinite(lo22)) {
+            const rawLine = isLong ? (hi22 - chandMult * a22) : (lo22 + chandMult * a22);
+            chandLine = chandLine === null
+              ? rawLine
+              : (isLong ? Math.max(chandLine, rawLine) : Math.min(chandLine, rawLine));
+            if ((isLong && prevCloseRef < chandLine) || (!isLong && prevCloseRef > chandLine)) {
+              const rVal = isLong ? (nextRealOpen - entry) / oneR : (entry - nextRealOpen) / oneR;
+              return { status: "closed", why: exitMode, exit: nextRealOpen, closeTime: bar.time, R: rVal, peakFav };
+            }
+          }
+        } else if (exitMode === "RSI_DIV" && i >= 2) {
+          if (checkDivergence(bars, rsiArr, isLong, opts.divLookback || 15, startTime, i)) {
+            const divExit = isLong ? bidOpen : askOpen;
+            const divR = isLong ? (divExit - entry) / oneR : (entry - divExit) / oneR;
+            return { status: "closed", why: "RSI_DIV", exit: divExit, closeTime: bar.time, R: divR, peakFav };
+          }
+        }
+      }
+
+      entrySeen = true;
+
+      // Initial SL always has priority over an intrabar BE trigger.
       if (isLong && bidLow <= currentSl) {
         const exit = Number.isFinite(bidOpen) && bidOpen < currentSl ? bidOpen : currentSl;
-        return capClosed({ status: 'closed', why: movedToBE ? 'BE' : 'SL', exit, closeTime: bar.time, R: (exit - entry) / risk, peakFav });
+        return {
+          status: 'closed',
+          why: movedToBE ? 'BE' : 'SL',
+          exit,
+          closeTime: bar.time,
+          R: (exit - entry) / oneR,
+          peakFav,
+        };
       }
+
       if (!isLong && askHigh >= currentSl) {
         const exit = Number.isFinite(askOpen) && askOpen > currentSl ? askOpen : currentSl;
-        return capClosed({ status: 'closed', why: movedToBE ? 'BE' : 'SL', exit, closeTime: bar.time, R: (entry - exit) / risk, peakFav });
+        return {
+          status: 'closed',
+          why: movedToBE ? 'BE' : 'SL',
+          exit,
+          closeTime: bar.time,
+          R: (entry - exit) / oneR,
+          peakFav,
+        };
       }
 
-      const curFavR = isLong ? (bidHigh - entry) / risk : (entry - askLow) / risk;
+      const favHigh = isLong ? bidHigh : askHigh;
+      const favLow = isLong ? bidLow : askLow;
+      const curFavR = isLong
+        ? (favHigh - entry) / oneR
+        : (entry - favLow) / oneR;
+
       if (curFavR > peakFav) peakFav = curFavR;
 
+      const closeRef = isLong ? bidClose : askClose;
+      currentR = isLong
+        ? (closeRef - entry) / oneR
+        : (entry - closeRef) / oneR;
+
+      // Intrabar BE: activate immediately when executable price reaches >= beAtR.
       if (!movedToBE && curFavR >= beAtR) {
-        currentSl = isLong ? Math.max(currentSl, entry) : Math.min(currentSl, entry);
+        currentSl = entry;
         movedToBE = true;
+
+        // If the same OHLC candle also retests entry, apply the approved
+        // conservative ambiguity rule: initial SL first, otherwise BE exit.
+        // A same-bar BE retest is only established when the candle
+        // opens on the safe side of entry and then crosses back to entry.
+        // An adverse gap at the open happened before this bar's BE trigger.
+        const beStopTouched = isLong
+          ? (bidOpen > entry && bidLow <= entry)
+          : (askOpen < entry && askHigh >= entry);
+
+        if (beStopTouched) {
+          return {
+            status: 'closed',
+            why: 'BE',
+            exit: entry,
+            closeTime: bar.time,
+            R: 0,
+            peakFav,
+          };
+        }
       }
 
       if (mode === 'range') {
         if (isLong && bidHigh >= rangeTp) {
-          return capClosed({ status: 'closed', why: 'TP', exit: rangeTp, closeTime: bar.time, R: (rangeTp - entry) / risk, peakFav });
+          return {
+            status: 'closed',
+            why: 'TP',
+            exit: rangeTp,
+            closeTime: bar.time,
+            R: (rangeTp - entry) / oneR,
+            peakFav,
+          };
         }
         if (!isLong && askLow <= rangeTp) {
-          return capClosed({ status: 'closed', why: 'TP', exit: rangeTp, closeTime: bar.time, R: (entry - rangeTp) / risk, peakFav });
+          return {
+            status: 'closed',
+            why: 'TP',
+            exit: rangeTp,
+            closeTime: bar.time,
+            R: (entry - rangeTp) / oneR,
+            peakFav,
+          };
         }
       }
 
-      if (bar.time - startTime >= maxHold) {
-        const exitPrice = isLong ? bidClose : askClose;
-        const rVal = isLong ? (exitPrice - entry) / risk : (entry - exitPrice) / risk;
-        return capClosed({ status: 'closed', why: 'TIME', exit: exitPrice, closeTime: bar.time, R: rVal, peakFav });
-      }
     }
 
-    return { status: 'open', currentSl, peakFav };
-    }
+    return { status: 'open', currentSl, peakFav, currentR };
+  }
 
     return { resolveTrade, calcRSI, calcAtrSeries, checkDivergence };
 })();

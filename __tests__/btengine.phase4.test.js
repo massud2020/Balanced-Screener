@@ -11,13 +11,29 @@ function makeTrendFixture() {
     if (i >= 196 && i <= 198) close = open - 0.00025;
     else if (i === 199) close = open + 0.00045;
     else close = open + 0.00018;
-    candles.push({ time: start + i * 300, open, high: Math.max(open, close) + 0.00006, low: Math.min(open, close) - 0.00006, close });
+    candles.push({
+      time: start + i * 300,
+      open,
+      bidOpen: open,
+      askOpen: open,
+      high: Math.max(open, close) + 0.00006,
+      low: Math.min(open, close) - 0.00006,
+      close
+    });
     price = close;
   }
   for (let i = 200; i < 280; i++) {
     const open = i === 200 ? price + 0.0002 : price;
     const close = open + 0.000001;
-    candles.push({ time: start + i * 300, open, high: close + 0.000005, low: open - 0.000005, close });
+    candles.push({
+      time: start + i * 300,
+      open,
+      bidOpen: open,
+      askOpen: open,
+      high: close + 0.000005,
+      low: open - 0.000005,
+      close
+    });
     price = close;
   }
   return candles;

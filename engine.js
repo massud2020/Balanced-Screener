@@ -31,12 +31,15 @@
     }
 
     /** Keep only structurally valid OHLC bars; fix swapped high/low when needed. */
-    function sanitizeCandles(candles, maxFix) {
+    function sanitizeCandles(candles, maxBars) {
         if (!Array.isArray(candles) || !candles.length) return [];
         const out = [];
         let fixed = 0;
-        const limit = maxFix == null ? candles.length : maxFix;
-        for (let i = 0; i < candles.length; i++) {
+        const requestedLimit = Number(maxBars);
+        const limit = maxBars == null || !Number.isFinite(requestedLimit)
+            ? candles.length
+            : Math.max(0, Math.min(candles.length, Math.floor(requestedLimit)));
+        for (let i = 0; i < limit; i++) {
             const c = candles[i];
             if (!c) continue;
             let o = Number(c.open), h = Number(c.high), l = Number(c.low), cl = Number(c.close), t = Number(c.time);
@@ -267,6 +270,164 @@
         return { upper, middle, lower };
     }
 
+    // Backtest-only incremental indicator cache. Each frame tracks raw and sanitized
+    // prefixes separately; indicators are appended only when a bar is fully closed.
+    function createIndicatorCache() {
+        return { frames: Object.create(null) };
+    }
+
+    function makeIndicatorFrame(source, maxBars) {
+        const requested = Number(maxBars);
+        const limit = maxBars == null || !Number.isFinite(requested)
+            ? source.length
+            : Math.max(0, Math.min(source.length, Math.floor(requested)));
+        return {
+            source, rawCursor: 0, rawLimit: limit, candles: [], closedCount: 0,
+            closes: [], tr: [], plusDM: [], minusDM: [],
+            ema21: [], ema50: [], ema200: [], rsi14: [], atr14: [], adx14: [],
+            bbUpper: [], bbMiddle: [], bbLower: [],
+            rsiState: null, adxState: null
+        };
+    }
+
+    function getCachedFrame(cache, key, source, maxBars) {
+        if (!cache || !cache.frames || !Array.isArray(source)) throw new Error('Invalid indicator cache');
+        const requested = Number(maxBars);
+        const limit = maxBars == null || !Number.isFinite(requested)
+            ? source.length
+            : Math.max(0, Math.min(source.length, Math.floor(requested)));
+        let frame = cache.frames[key];
+        if (!frame || frame.source !== source || limit < frame.rawCursor) {
+            frame = makeIndicatorFrame(source, maxBars);
+            cache.frames[key] = frame;
+        }
+        if (limit > frame.rawCursor) {
+            const newlySanitized = sanitizeCandles(source.slice(frame.rawCursor, limit));
+            if (newlySanitized.length) frame.candles.push(...newlySanitized);
+        }
+        frame.rawCursor = limit;
+        frame.rawLimit = limit;
+        return frame;
+    }
+
+    function appendCachedIndicators(frame, closedCount) {
+        if (closedCount < frame.closedCount) throw new Error('Closed candle cursor moved backwards');
+        const periods = [21, 50, 200];
+        for (let i = frame.closedCount; i < closedCount; i++) {
+            const candle = frame.candles[i];
+            const close = Number(candle.close);
+            frame.closes.push(close);
+            const n = i + 1;
+
+            for (const period of periods) {
+                const key = period === 21 ? 'ema21' : period === 50 ? 'ema50' : 'ema200';
+                const out = frame[key];
+                out.push(null);
+                if (n === period) {
+                    let sum = 0;
+                    for (let j = 0; j < period; j++) sum += frame.closes[j];
+                    out[i] = sum / period;
+                } else if (n > period) {
+                    const k = 2 / (period + 1);
+                    out[i] = frame.closes[i] * k + out[i - 1] * (1 - k);
+                }
+            }
+
+            frame.rsi14.push(null);
+            if (n === 15) {
+                let gains = 0, losses = 0;
+                for (let j = 1; j <= 14; j++) {
+                    const diff = frame.closes[j] - frame.closes[j - 1];
+                    if (diff > 0) gains += diff;
+                    else if (diff < 0) losses += Math.abs(diff);
+                }
+                frame.rsiState = { avgGain: gains / 14, avgLoss: losses / 14 };
+            } else if (n > 15) {
+                const diff = frame.closes[i] - frame.closes[i - 1];
+                const gain = diff > 0 ? diff : 0;
+                const loss = diff < 0 ? -diff : 0;
+                frame.rsiState.avgGain = ((frame.rsiState.avgGain * 13) + gain) / 14;
+                frame.rsiState.avgLoss = ((frame.rsiState.avgLoss * 13) + loss) / 14;
+            }
+            if (n >= 15) {
+                const g = frame.rsiState.avgGain, l = frame.rsiState.avgLoss;
+                if (g === 0 && l === 0) frame.rsi14[i] = 50;
+                else if (l === 0) frame.rsi14[i] = 100;
+                else if (g === 0) frame.rsi14[i] = 0;
+                else { const rs = g / l; frame.rsi14[i] = 100 - (100 / (1 + rs)); }
+            }
+
+            let tr = 0, plus = 0, minus = 0;
+            if (i === 0) tr = candle.high - candle.low;
+            else {
+                const previous = frame.candles[i - 1];
+                tr = Math.max(candle.high - candle.low, Math.abs(candle.high - previous.close), Math.abs(candle.low - previous.close));
+                const upMove = candle.high - previous.high;
+                const downMove = previous.low - candle.low;
+                plus = (upMove > downMove && upMove > 0) ? upMove : 0;
+                minus = (downMove > upMove && downMove > 0) ? downMove : 0;
+            }
+            frame.tr.push(tr); frame.plusDM.push(plus); frame.minusDM.push(minus);
+
+            frame.atr14.push(null);
+            if (n === 15) {
+                let sum = 0;
+                for (let j = 0; j < 14; j++) sum += frame.tr[j];
+                frame.atr14[13] = sum / 14;
+                frame.atr14[i] = (frame.atr14[i - 1] * 13 + frame.tr[i]) / 14;
+            } else if (n > 15) {
+                frame.atr14[i] = (frame.atr14[i - 1] * 13 + frame.tr[i]) / 14;
+            }
+
+            frame.adx14.push(null);
+            if (n === 15) {
+                let trSeed = 0, plusSeed = 0, minusSeed = 0;
+                for (let j = 1; j <= 14; j++) {
+                    trSeed += frame.tr[j]; plusSeed += frame.plusDM[j]; minusSeed += frame.minusDM[j];
+                }
+                frame.adxState = { trSmooth: trSeed, plusSmooth: plusSeed, minusSmooth: minusSeed, dx: [] };
+                const diP = (plusSeed / trSeed) * 100;
+                const diM = (minusSeed / trSeed) * 100;
+                const diSum = diP + diM;
+                frame.adxState.dx[14] = (!Number.isFinite(trSeed) || trSeed <= 0) ? 0 : (diSum === 0 ? 0 : Math.abs(diP - diM) / diSum * 100);
+            } else if (n > 15) {
+                const st = frame.adxState;
+                st.trSmooth = st.trSmooth - (st.trSmooth / 14) + frame.tr[i];
+                st.plusSmooth = st.plusSmooth - (st.plusSmooth / 14) + frame.plusDM[i];
+                st.minusSmooth = st.minusSmooth - (st.minusSmooth / 14) + frame.minusDM[i];
+                let dx = 0;
+                if (Number.isFinite(st.trSmooth) && st.trSmooth > 0) {
+                    const diP = (st.plusSmooth / st.trSmooth) * 100;
+                    const diM = (st.minusSmooth / st.trSmooth) * 100;
+                    const diSum = diP + diM;
+                    dx = diSum === 0 ? 0 : (Math.abs(diP - diM) / diSum) * 100;
+                }
+                st.dx[i] = dx;
+            }
+            if (n === 28) {
+                let sum = 0;
+                for (let j = 14; j <= 27; j++) sum += frame.adxState.dx[j];
+                frame.adx14[i] = Math.max(0, Math.min(100, sum / 14));
+            } else if (n > 28) {
+                const dx = frame.adxState.dx[i];
+                frame.adx14[i] = Math.max(0, Math.min(100, ((frame.adx14[i - 1] * 13) + dx) / 14));
+            }
+
+            frame.bbUpper.push(null); frame.bbMiddle.push(null); frame.bbLower.push(null);
+            if (n >= 20) {
+                const slice = frame.closes.slice(i - 19, i + 1);
+                const sum = slice.reduce((a, b) => a + b, 0);
+                const sma = sum / 20;
+                const variance = slice.reduce((a, b) => a + Math.pow(b - sma, 2), 0) / 20;
+                const stdDev = Math.sqrt(variance);
+                frame.bbUpper[i] = sma + 2 * stdDev;
+                frame.bbMiddle[i] = sma;
+                frame.bbLower[i] = sma - 2 * stdDev;
+            }
+        }
+        frame.closedCount = closedCount;
+    }
+
     function dropForming(candles, intervalSec = 300, nowSec = Date.now() / 1000) {
         if (!candles || !candles.length) return [];
         const last = candles[candles.length - 1];
@@ -383,13 +544,29 @@
         }
     }
 
-    function evaluate(symbol, candlesM5, candlesM15, candlesH1, opts = {}, nowSec = Date.now() / 1000) {
+    function evaluate(symbol, candlesM5, candlesM15, candlesH1, opts = {}, nowSec = Date.now() / 1000, viewLengths = null, indicatorCache = null) {
         try {
         // Normalize inputs — bad OHLC must not crash the scanner
         if (!Array.isArray(candlesM5)) return emptyResult('داده M5 نامعتبر');
-        candlesM5 = sanitizeCandles(candlesM5);
-        candlesM15 = sanitizeCandles(Array.isArray(candlesM15) ? candlesM15 : []);
-        candlesH1 = sanitizeCandles(Array.isArray(candlesH1) ? candlesH1 : []);
+        let cachedM5 = null, cachedM15 = null, cachedH1 = null;
+        if (indicatorCache) {
+            cachedM5 = getCachedFrame(indicatorCache, 'm5', candlesM5, viewLengths && viewLengths.m5);
+            cachedM15 = getCachedFrame(indicatorCache, 'm15', Array.isArray(candlesM15) ? candlesM15 : [], viewLengths && viewLengths.m15);
+            cachedH1 = getCachedFrame(indicatorCache, 'h1', Array.isArray(candlesH1) ? candlesH1 : [], viewLengths && viewLengths.h1);
+            candlesM5 = cachedM5.candles;
+            candlesM15 = cachedM15.candles;
+            candlesH1 = cachedH1.candles;
+        } else {
+            candlesM5 = sanitizeCandles(candlesM5, viewLengths && viewLengths.m5);
+            candlesM15 = sanitizeCandles(
+                Array.isArray(candlesM15) ? candlesM15 : [],
+                viewLengths && viewLengths.m15
+            );
+            candlesH1 = sanitizeCandles(
+                Array.isArray(candlesH1) ? candlesH1 : [],
+                viewLengths && viewLengths.h1
+            );
+        }
         if (typeof nowSec !== 'number' || !Number.isFinite(nowSec)) nowSec = Date.now() / 1000;
 
         const preset = getPreset(symbol);
@@ -410,15 +587,31 @@
             return { side: null, checkedSide: 'LONG', fail: "کمبود کندل تایم‌فریم سیگنال", pass: 0, total: 0, checks: [], score: 0, maxScore: 0, scorePercent: 0, tier: null };
         }
 
-        const closes = cl.map(c => Number(c.close));
-        if (!closes.length || closes.some(v => !Number.isFinite(v))) return emptyResult("قیمت close نامعتبر");
-        const ema21 = ema(closes, 21), ema50 = ema(closes, 50), ema200 = ema(closes, 200);
-        const rsiArr = rsi(closes, 14), atrArr = atr(cl, 14), adxArr = adx(cl, 14);
-        const bb = bollingerBands(closes, 20, 2);
+        let closes, ema21, ema50, ema200, rsiArr, atrArr, adxArr, bb;
+        if (indicatorCache) {
+            appendCachedIndicators(cachedM5, cl.length);
+            closes = cachedM5.closes;
+            ema21 = cachedM5.ema21;
+            ema50 = cachedM5.ema50;
+            ema200 = cachedM5.ema200;
+            rsiArr = cachedM5.rsi14;
+            atrArr = cachedM5.atr14;
+            adxArr = cachedM5.adx14;
+            bb = { upper: cachedM5.bbUpper, middle: cachedM5.bbMiddle, lower: cachedM5.bbLower };
+        } else {
+            closes = cl.map(c => Number(c.close));
+            ema21 = ema(closes, 21); ema50 = ema(closes, 50); ema200 = ema(closes, 200);
+            rsiArr = rsi(closes, 14); atrArr = atr(cl, 14); adxArr = adx(cl, 14);
+            bb = bollingerBands(closes, 20, 2);
+        }
+        if (!closes.length || (!indicatorCache && closes.some(v => !Number.isFinite(v)))) return emptyResult("قیمت close نامعتبر");
 
         const idx = cl.length - 1;
         const lastClose = closes[idx], lastRsi = rsiArr[idx];
-        const lastAtr = (Number.isFinite(atrArr[idx]) && atrArr[idx] > 0) ? atrArr[idx] : (cl[idx].high - cl[idx].low);
+        const lastAtr = atrArr[idx];
+        if (!Number.isFinite(lastAtr) || lastAtr <= 0) {
+            return emptyResult("ATR(14) نامعتبر یا ناکافی");
+        }
         const lastAdx = Number.isFinite(adxArr[idx]) ? adxArr[idx] : 20;
         const lastUpper = bb.upper[idx], lastLower = bb.lower[idx];
 
@@ -426,11 +619,29 @@
         const closedH1 = dropForming(candlesH1 || [], 3600, nowSec);
         const closedM15 = dropForming(candlesM15 || [], 900, nowSec);
 
+        let h1Adx = null;
+        if (closedH1.length >= 28) {
+            if (indicatorCache) {
+                appendCachedIndicators(cachedH1, closedH1.length);
+                h1Adx = cachedH1.adx14[closedH1.length - 1];
+            } else {
+                const h1AdxArr = adx(closedH1, 14);
+                h1Adx = h1AdxArr[closedH1.length - 1];
+            }
+        }
+
         let h1Trend = 'NEUTRAL';
         if (closedH1.length >= 200) {
-            const h1Closes = closedH1.map(c => c.close);
-            const h1Ema50 = ema(h1Closes, 50)[closedH1.length - 1];
-            const h1Ema200 = ema(h1Closes, 200)[closedH1.length - 1];
+            let h1Ema50, h1Ema200;
+            if (indicatorCache) {
+                appendCachedIndicators(cachedH1, closedH1.length);
+                h1Ema50 = cachedH1.ema50[closedH1.length - 1];
+                h1Ema200 = cachedH1.ema200[closedH1.length - 1];
+            } else {
+                const h1Closes = closedH1.map(c => c.close);
+                h1Ema50 = ema(h1Closes, 50)[closedH1.length - 1];
+                h1Ema200 = ema(h1Closes, 200)[closedH1.length - 1];
+            }
             if (Number.isFinite(h1Ema50) && Number.isFinite(h1Ema200)) {
                 if (h1Ema50 > h1Ema200) h1Trend = 'UP'; else if (h1Ema50 < h1Ema200) h1Trend = 'DOWN';
             }
@@ -438,15 +649,35 @@
 
         let m15Trend = 'NEUTRAL';
         if (closedM15.length >= 50) {
-            const m15Closes = closedM15.map(c => c.close);
-            const m15Ema21 = ema(m15Closes, 21)[closedM15.length - 1];
-            const m15Ema50 = ema(m15Closes, 50)[closedM15.length - 1];
+            let m15Ema21, m15Ema50;
+            if (indicatorCache) {
+                appendCachedIndicators(cachedM15, closedM15.length);
+                m15Ema21 = cachedM15.ema21[closedM15.length - 1];
+                m15Ema50 = cachedM15.ema50[closedM15.length - 1];
+            } else {
+                const m15Closes = closedM15.map(c => c.close);
+                m15Ema21 = ema(m15Closes, 21)[closedM15.length - 1];
+                m15Ema50 = ema(m15Closes, 50)[closedM15.length - 1];
+            }
             if (Number.isFinite(m15Ema21) && Number.isFinite(m15Ema50)) {
                 if (m15Ema21 > m15Ema50) m15Trend = 'UP'; else if (m15Ema21 < m15Ema50) m15Trend = 'DOWN';
             }
         }
 
-        const mode = opts.mode || (preset.mode) || (lastAdx >= 22 ? "pattern" : "range");
+        const dynamicRegime = opts.regimeSelector === "h1" || opts.regimeSelector === "m5";
+        let mode;
+        if (opts.regimeSelector === "h1") {
+            const threshold = opts.h1AdxThreshold;
+            if (threshold == null || !Number.isFinite(Number(threshold)) ||
+                !Number.isFinite(h1Adx)) {
+                return emptyResult("داده یا آستانه ADX تایم‌فریم H1 معتبر نیست");
+            }
+            mode = h1Adx >= Number(threshold) ? "pattern" : "range";
+        } else if (opts.regimeSelector === "m5") {
+            mode = lastAdx >= 22 ? "pattern" : "range";
+        } else {
+            mode = opts.mode || (preset.mode) || (lastAdx >= 22 ? "pattern" : "range");
+        }
         const checks = [];
         let side = null;
         let checkedSide = 'LONG';
@@ -549,7 +780,7 @@
             checks.push({ l: rangeLabel, ok: isRangeOk, v: `RSI ${lastRsi.toFixed(1)}`, w: 2.0 });
             if (!isRangeOk && !failReason) failReason = "شرایط رنج برقرار نیست";
         } else {
-            if (opts.adx !== false) {
+            if (opts.adx !== false && !(opts.regimeSelector === "h1" && mode === "pattern")) {
                 const prevAdx = Number.isFinite(adxArr[idx - 2]) ? adxArr[idx - 2] : lastAdx;
             const adxExhausted = lastAdx > 38 && lastAdx < prevAdx;
             const isTrending = lastAdx >= (opts.adxMin || 20) && !adxExhausted;
@@ -664,8 +895,18 @@
             ? (Number(opts.rangeSlAtr) > 0 ? Number(opts.rangeSlAtr) : (Number(opts.slAtr) > 0 ? Number(opts.slAtr) : 1.6))
             : (Number(opts.slAtr) > 0 ? Number(opts.slAtr) : (Number(opts.atrMultSL) > 0 ? Number(opts.atrMultSL) : 1.5));
         const maxRiskAtr = mode === "range" && Number(opts.rangeMaxRiskATR) > 0 ? Number(opts.rangeMaxRiskATR) : Infinity;
-        const effectiveSlAtr = Math.min(requestedSlAtr, maxRiskAtr);
-        const riskDist = lastAtr * effectiveSlAtr;
+        const configuredRAtr = Number(opts.rAtrMult);
+        const hasExplicitRUnit = Number.isFinite(configuredRAtr) && configuredRAtr > 0;
+
+        // Explicit backtest scenarios define 1R and the initial stop independently
+        // of legacy preset caps. Preserve legacy behavior when rAtrMult is absent.
+        const effectiveSlAtr = hasExplicitRUnit
+            ? 2 * configuredRAtr
+            : Math.min(requestedSlAtr, maxRiskAtr);
+        const oneR = hasExplicitRUnit ? lastAtr * configuredRAtr : lastAtr * effectiveSlAtr * (mode === "range" ? 0.5 : 1);
+        const riskDist = hasExplicitRUnit
+            ? 2 * oneR
+            : lastAtr * effectiveSlAtr;
         let structOk = true;
         if (mode !== "range") {
             if (checkedSide === "LONG" && Number.isFinite(swings.swingHigh) && swings.swingHigh > lastClose && (swings.swingHigh - lastClose) < riskDist) structOk = false;
@@ -677,22 +918,19 @@
         const entry = lastClose;
         let sl = checkedSide === "LONG" ? entry - riskDist : entry + riskDist;
         const isCrypto = /USDT$|BTC|ETH|SOL|BNB|XRP|ADA|DOGE/i.test(String(symbol));
-        let tp1R = mode === "range"
-            ? (Number(opts.rangeTpMult) > 0 ? Number(opts.rangeTpMult) : (Number(opts.rangeMinRR) > 0 ? Number(opts.rangeMinRR) : 1.5))
-            : (Number(opts.tp1R) > 0 ? Number(opts.tp1R) : 2.0);
-      // - RANGE: fixed TP from rangeTpMult
-        const tp2R = mode === "range" ? tp1R : (Number(opts.tp2R) > 0 ? Number(opts.tp2R) : 3.5);
-        let tp1 = checkedSide === "LONG" ? entry + riskDist * tp1R : entry - riskDist * tp1R;
-        let tp2 = checkedSide === "LONG" ? entry + riskDist * tp2R : entry - riskDist * tp2R;
+        const tp1R = mode === "range" ? 2.0 : (Number(opts.tp1R) > 0 ? Number(opts.tp1R) : 2.0);
+        const tp2R = mode === "range" ? 2.0 : (Number(opts.tp2R) > 0 ? Number(opts.tp2R) : 3.5);
+        let tp1 = checkedSide === "LONG" ? entry + oneR * tp1R : entry - oneR * tp1R;
+        let tp2 = checkedSide === "LONG" ? entry + oneR * tp2R : entry - oneR * tp2R;
 
         if (checkedSide === "LONG") {
             if (sl >= entry) sl = entry - riskDist;
-            if (tp1 <= entry) tp1 = entry + riskDist * tp1R;
-            if (tp2 <= entry) tp2 = entry + riskDist * tp2R;
+            if (tp1 <= entry) tp1 = entry + oneR * tp1R;
+            if (tp2 <= entry) tp2 = entry + oneR * tp2R;
         } else {
             if (sl <= entry) sl = entry + riskDist;
-            if (tp1 >= entry) tp1 = entry - riskDist * tp1R;
-            if (tp2 >= entry) tp2 = entry - riskDist * tp2R;
+            if (tp1 >= entry) tp1 = entry - oneR * tp1R;
+            if (tp2 >= entry) tp2 = entry - oneR * tp2R;
         }
 
         let score = 0, maxScore = 0;
@@ -747,12 +985,12 @@
             tp2: mode === "range" ? tp2 : null,
             tp1R: mode === "range" ? tp1R : null,
             tp2R: mode === "range" ? tp2R : null,
-            exitPolicy: mode === "range" ? "RANGE_TP" : "RSI_DIV_TRAIL",
-            exitPolicyNote: mode === "range" ? ("TP ثابت " + Number(tp1R).toFixed(1) + "R") : "بدون TP ثابت — RSI واگرایی + تریل بعد +1R",
-            rsi: lastRsi, adx: lastAdx,
-            trailingAtrStep: lastAtr * (Number(opts.trailingAtrMult) > 0 ? Number(opts.trailingAtrMult) : 1.2),
+            exitPolicy: mode === "range" ? "RANGE_TP" : "RSI_DIV",
+            exitPolicyNote: mode === "range" ? ("TP ثابت " + Number(tp1R).toFixed(1) + "R") : "بدون TP ثابت — خروج با واگرایی RSI",
+            rsi: lastRsi, adx: lastAdx, h1Adx,
             atr: lastAtr,
             effectiveSlAtr,
+            oneR,
             correlationGroup: getCorrelationGroup(symbol),
             hardGates: mode === "range" ? [] : [
                 { name: "EMA21/EMA50/EMA200", passed: trendEmaGate },
@@ -768,5 +1006,5 @@
 
     }
 
-    return { ema, rsi, atr, adx, bollingerBands, dropForming, findSwingLevels, checkPattern3to1, evaluate, getCorrelationGroup, getCorrelationGroups, getAssetClass, filterCorrelated, CORRELATION_GROUPS, isSessionActive, isInTradingSession: isSessionActive, isNewsBlackout };
+    return { ema, rsi, atr, adx, bollingerBands, dropForming, createIndicatorCache, findSwingLevels, checkPattern3to1, evaluate, getCorrelationGroup, getCorrelationGroups, getAssetClass, filterCorrelated, CORRELATION_GROUPS, isSessionActive, isInTradingSession: isSessionActive, isNewsBlackout };
 }));

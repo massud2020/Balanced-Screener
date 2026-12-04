@@ -1215,11 +1215,11 @@ function checkLogic(r) {
     const isL = r.side === 'LONG';
     const tpE = Number(r.tp), entryE = Number(r.entry), slE = Number(r.sl);
     if (isL) {
-        if (slE >= entryE) return { valid: false, msg: 'حد ضرر بالاتر از ورود' };
+        if (slE > entryE) return { valid: false, msg: 'حد ضرر بالاتر از ورود' };
         if (tpE < entryE) return { valid: false, msg: 'حد سود پایین‌تر از ورود' };
         if (Math.abs(tpE - entryE) < 0.0001) return { valid: true, isBE: true };
     } else {
-        if (slE <= entryE) return { valid: false, msg: 'حد ضرر پایین‌تر از ورود' };
+        if (slE < entryE) return { valid: false, msg: 'حد ضرر پایین‌تر از ورود' };
         if (tpE > entryE) return { valid: false, msg: 'حد سود بالاتر از ورود' };
         if (Math.abs(tpE - entryE) < 0.0001) return { valid: true, isBE: true };
     }

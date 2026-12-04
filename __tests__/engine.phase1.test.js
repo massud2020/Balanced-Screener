@@ -8,6 +8,24 @@ describe('Phase 1 core-engine corrections', () => {
     expect(values[39]).toBe(50);
   });
 
+  test('evaluate rejects a flat series when ATR(14) is zero', () => {
+    const bars = Array.from({ length: 240 }, (_, i) =>
+      candle(i * 300, 100, 100, 100, 100)
+    );
+
+    const atrValues = E.atr(bars, 14);
+    expect(atrValues[239]).toBe(0);
+
+    const result = E.evaluate('TEST', bars, [], [], {
+      mode: 'pattern', adx: false, trend: false, emax: false,
+      nc: false, pat: false, pa: false, m15: false, h1: false
+    }, 240 * 300 + 600);
+
+    expect(result.side).toBeNull();
+    expect(result.fail).toContain('ATR(14)');
+    expect(result.checks).toEqual([]);
+  });
+
   test('ADX uses Wilder smoothing and remains within 0..100', () => {
     const bars = Array.from({ length: 80 }, (_, i) =>
       candle(i * 300, 100 + i, 102 + i, 99 + i, 101 + i)

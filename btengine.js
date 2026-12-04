@@ -21,7 +21,7 @@
     }
 
     // Shared exit policy used by live scanner and historical simulation.
-    function simulateTrade(side, entry, sl, tp1, tp2, trailingAtrStep, futureCandles, costR, mode = "pattern", startTime = 0, opts = {}) {
+    function simulateTrade(side, entry, sl, tp1, tp2, futureCandles, costR, mode = "pattern", startTime = 0, opts = {}) {
         const state = TradePolicy.resolveTrade({
             side, entry, sl, mode, bars: futureCandles,
             startTime, maxHoldSec: opts.maxHoldSec || (6 * 3600), opts,
@@ -34,6 +34,45 @@
             result: netR > 0 ? "win" : (netR < 0 ? "loss" : "flat"),
             R: +netR.toFixed(4)
         };
+    }
+
+    function getBacktestRisk(result, opts = {}) {
+        const side = result && result.side;
+        if (side !== "LONG" && side !== "SHORT") return null;
+
+        const entry = Number(result && result.entry);
+        const sl = Number(result && result.sl);
+
+        if (!Number.isFinite(entry) || !Number.isFinite(sl)) return null;
+
+        // LONG stop must be below entry; SHORT stop must be above entry.
+        if (side === "LONG" ? sl >= entry : sl <= entry) return null;
+
+        const riskDist = Math.abs(entry - sl);
+        if (!Number.isFinite(riskDist) || riskDist <= 0) return null;
+
+        const configuredRAtr = Number(opts.rAtrMult);
+        const hasExplicitRUnit = Number.isFinite(configuredRAtr) && configuredRAtr > 0;
+
+        if (hasExplicitRUnit) {
+            const oneR = Number(result && result.oneR);
+            if (!Number.isFinite(oneR) || oneR <= 0) return null;
+
+            const expectedRiskDist = 2 * oneR;
+            const tolerance = Math.max(1e-10, Math.abs(expectedRiskDist) * 1e-8);
+
+            if (Math.abs(riskDist - expectedRiskDist) > tolerance) return null;
+
+            return { riskDist, oneR };
+        }
+
+        // Preserve compatibility for legacy callers without an explicit R scenario.
+        const suppliedOneR = Number(result && result.oneR);
+        const oneR = Number.isFinite(suppliedOneR) && suppliedOneR > 0
+            ? suppliedOneR
+            : riskDist;
+
+        return { riskDist, oneR };
     }
 
     function runBacktestOnSymbol(symbol, candlesM5, candlesM15, candlesH1, opts = {}) {
@@ -74,6 +113,9 @@
         const m15Full = m15.length;
         const h1Full = h1.length;
         let i15 = 0, iH1 = 0;
+        // A fresh cache per symbol backtest; never shared across runs.
+        const indicatorCache = typeof Engine.createIndicatorCache === 'function'
+            ? Engine.createIndicatorCache() : null;
 
         try {
         for (let i = 199; i < m5Full - 1; i++) {
@@ -95,22 +137,57 @@
         while (i15 < m15Full && m15[i15] && Number.isFinite(Number(m15[i15].time)) && Number(m15[i15].time) <= decisionTime) i15++;
         while (iH1 < h1Full && h1[iH1] && Number.isFinite(Number(h1[iH1].time)) && Number(h1[iH1].time) <= decisionTime) iH1++;
 
-        const m5View = m5.slice(0, i + 1);
-        const m15View = m15.slice(0, i15);
-        const h1View = h1.slice(0, iH1);
-
-        const result = Engine.evaluate(symbol, m5View, m15View, h1View, opts, decisionTime);
+        const result = Engine.evaluate(
+            symbol, m5, m15, h1, opts, decisionTime,
+            { m5: i + 1, m15: i15, h1: iH1 },
+            indicatorCache
+        );
         if (!result || !result.side) continue;
 
-        const nextOpen = Number(nextM5.open);
-        const riskDist = Math.abs(result.entry - result.sl);
-        if (!(riskDist > 0) || !Number.isFinite(riskDist) || !Number.isFinite(nextOpen)) continue;
+        const cryptoExecution = /USDT|BTC|ETH|SOL|CRYPTO/i.test(normalizedSymbol);
+
+        const hasBidAskEntry =
+          nextM5.bidOpen != null &&
+          nextM5.askOpen != null &&
+          Number.isFinite(Number(nextM5.bidOpen)) &&
+          Number.isFinite(Number(nextM5.askOpen)) &&
+          Number(nextM5.bidOpen) <= Number(nextM5.askOpen);
+
+        // Crypto uses its single SPOT price stream.
+        // LONG enters at ASK; SHORT enters at BID.
+        const nextOpen = cryptoExecution
+          ? Number(nextM5.open)
+          : (result.side === "LONG"
+              ? Number(nextM5.askOpen)
+              : Number(nextM5.bidOpen));
+
+        const risk = getBacktestRisk(result, opts);
+        if (
+          !risk ||
+          !Number.isFinite(nextOpen) ||
+          (!cryptoExecution && !hasBidAskEntry)
+        ) continue;
+
+        const { riskDist, oneR } = risk;
+
+        // Preserve the existing spread-quality gate using the real
+        // executable BID/ASK spread, not an additional R cost.
+        if (!cryptoExecution) {
+          const actualSpread = Number(nextM5.askOpen) - Number(nextM5.bidOpen);
+          const actualSpreadR = actualSpread / oneR;
+          if (
+            !Number.isFinite(actualSpreadR) ||
+            actualSpread < 0 ||
+            actualSpreadR > maxSpreadR
+          ) continue;
+        }
+
         const direction = result.side === "LONG" ? 1 : -1;
         const executionSl = nextOpen - direction * riskDist;
-        const tp1R = Number(result.tp1R) > 0 ? Number(result.tp1R) : 1.5;
-        const tp2R = Number(result.tp2R) > 0 ? Number(result.tp2R) : (result.mode === "range" ? 1.5 : 4.0);
-        const executionTp1 = nextOpen + direction * riskDist * tp1R;
-        const executionTp2 = nextOpen + direction * riskDist * tp2R;
+        const tp1R = result.mode === "range" ? 2.0 : (Number(result.tp1R) > 0 ? Number(result.tp1R) : 2.0);
+        const tp2R = result.mode === "range" ? 2.0 : (Number(result.tp2R) > 0 ? Number(result.tp2R) : 4.0);
+        const executionTp1 = nextOpen + direction * oneR * tp1R;
+        const executionTp2 = nextOpen + direction * oneR * tp2R;
         const executionResult = {
           ...result, entry: nextOpen, sl: executionSl,
           tp: result.mode === 'range' ? executionTp1 : null,
@@ -119,8 +196,12 @@
           openTime: executionTime
         };
 
-        const costR = baseCostPrice / riskDist;
-        if (costR > maxSpreadR) continue;
+
+        const hasExplicitCostR = opts.costR != null &&
+          Number.isFinite(Number(opts.costR)) && Number(opts.costR) >= 0;
+        const costR = hasExplicitCostR ? Number(opts.costR) : baseCostPrice / oneR;
+        // maxSpreadR is a spread-quality gate, not a cap on experimental cost scenarios.
+        if (!hasExplicitCostR && costR > maxSpreadR) continue;
 
         const from = Math.max(0, i - 100);
         const to = Math.min(m5Full, i + 501);
@@ -129,12 +210,13 @@
 
         const tradeOpts = {
           ...opts,
-          rangeTpMult: Number(opts.rangeTpMult) > 0 ? Number(opts.rangeTpMult) : Number(result.tp1R) || 1.5,
-          trailingAtrMult: Number(opts.trailingAtrMult) > 0 ? Number(opts.trailingAtrMult) : 0.5
+          exitMode: opts.exitMode ?? opts.exitMethod,
+          oneR,
+          rangeTpMult: result.mode === "range" ? 2.0 : (Number(opts.rangeTpMult) > 0 ? Number(opts.rangeTpMult) : 2.0),
         };
         const outcome = simulateTrade(
           executionResult.side, executionResult.entry, executionResult.sl, executionResult.tp1,
-          executionResult.tp2, executionResult.trailingAtrStep, futureCandles, costR,
+          executionResult.tp2, futureCandles, costR,
           executionResult.mode || opts.mode || "pattern", executionTime, tradeOpts
         );
         if (!outcome) break;
@@ -191,5 +273,5 @@
         return selected;
     }
 
-    return { runBacktestOnSymbol, calculateStats, isMarketOpen, simulateTrade, applyPortfolioConstraints };
+    return { runBacktestOnSymbol, calculateStats, isMarketOpen, simulateTrade, applyPortfolioConstraints, getBacktestRisk };
 }));

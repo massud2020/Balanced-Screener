@@ -1,0 +1,37 @@
+========== BALANCED SCREENER SOURCE AUDIT ==========
+Mon Nov 30 12:09:25 +0330 2026
+
+========== PRESETS.JS ==========
+6:// rangeMinATR = minimum Bollinger width / ATR; rangeTpMult = Range target in R;
+7:// rangeMaxRiskATR = cap on Range stop distance; rangeMinTouches counts band touches.
+23:    EURUSD: { mode: 'pattern', adxMin: 23, rsiL: 42, rsiS: 58, minRatio: 0.5, maxDistATR: 3.2, atrMultSL: 1.7, swingLook: 12, rangeAdxMax: 18, rangeMinATR: 2.6, rangeTpMult: 1.7, rangeMaxRiskATR: 2.6, minScorePercent: 85 },
+24:    GBPUSD: { mode: 'pattern', adxMin: 24, rsiL: 42, rsiS: 58, minRatio: 0.5, maxDistATR: 3.8, atrMultSL: 1.9, swingLook: 10, rangeAdxMax: 19, rangeMinATR: 2.9, rangeTpMult: 1.6, rangeMaxRiskATR: 2.9, minScorePercent: 90 },
+25:    EURJPY: { mode: 'pattern', adxMin: 23, atrMultSL: 1.8, rangeAdxMax: 19, rangeMinATR: 2.7, rangeTpMult: 1.6, rangeMaxRiskATR: 2.7, minScorePercent: 85 },
+26:    AUDUSD: { mode: 'pattern', adxMin: 22, rsiL: 42, rsiS: 58, minRatio: 0.5, maxDistATR: 3.4, atrMultSL: 1.75, swingLook: 11, rangeAdxMax: 19, rangeMinATR: 2.7, rangeTpMult: 1.65, rangeMaxRiskATR: 2.7 },
+27:    NZDUSD: { mode: 'pattern', adxMin: 22, rsiL: 42, rsiS: 58, minRatio: 0.5, maxDistATR: 3.4, atrMultSL: 1.75, swingLook: 11, rangeAdxMax: 19, rangeMinATR: 2.7, rangeTpMult: 1.65, rangeMaxRiskATR: 2.7 },
+28:    USDCAD: { mode: 'pattern', adxMin: 22, atrMultSL: 1.8, rangeAdxMax: 19, rangeMinATR: 2.7, rangeTpMult: 1.6, rangeMaxRiskATR: 2.7 },
+29:    XAUUSD: { mode: 'pattern', adxMin: 22, rsiL: 42, rsiS: 58, minRatio: 0.5, maxDistATR: 4.5, atrMultSL: 2.1, swingLook: 8, rangeAdxMax: 21, rangeMinATR: 3.2, rangeTpMult: 1.5, rangeMaxRiskATR: 3.2, rangeRsiL: 42, rangeRsiS: 58, minScorePercent: 90 },
+30:    GOLD: { mode: 'pattern', adxMin: 22, atrMultSL: 2.1, rangeAdxMax: 21, rangeMinATR: 3.2, rangeTpMult: 1.5, rangeMaxRiskATR: 3.2, rangeRsiL: 42, rangeRsiS: 58, minScorePercent: 90 },
+32:    BTCUSDT: { mode: 'pattern', adxMin: 20, rsiL: 42, rsiS: 58, minRatio: 0.5, maxDistATR: 5.0, atrMultSL: 2.3, swingLook: 7, rangeAdxMax: 22, rangeMinATR: 3.5, rangeTpMult: 1.4, rangeMaxRiskATR: 3.5, rangeRsiL: 42, rangeRsiS: 58 },
+33:    ETHUSDT: { mode: 'pattern', adxMin: 21, rsiL: 42, rsiS: 58, minRatio: 0.5, maxDistATR: 4.8, atrMultSL: 2.2, swingLook: 8, rangeAdxMax: 22, rangeMinATR: 3.3, rangeTpMult: 1.45, rangeMaxRiskATR: 3.4 },
+34:    RANGE_STRICT: { mode: 'range', rangeAdxMax: 17, rangeMinATR: 3.0, rangeMinTouches: 4, rangeTpMult: 1.8, rangeMaxRiskATR: 2.5, rangeRsiL: 42, rangeRsiS: 58, rangeTouchPct: 0.10 },
+35:    RANGE_RELAXED: { mode: 'range', rangeAdxMax: 22, rangeMinATR: 2.4, rangeMinTouches: 2, rangeTpMult: 1.4, rangeMaxRiskATR: 3.0, rangeRsiL: 42, rangeRsiS: 58, rangeTouchPct: 0.15 }
+
+========== SCAN.JS ==========
+20:const MODES = (process.env.MODES || "pattern,range").split(",").map(x => x.trim()).filter(x => x === "pattern" || x === "range");
+28:const NAME = { pattern: "روند / الگوی ۳+۱", range: "استراتژی رنج" };
+61:  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sy)}?interval=${iv}&range=${rg}&includePrePost=false`;
+177:  const holdLimit = (a.mode !== "range" && Number(a.peakFav || 0) >= 1.0) ? 18 * 3600 : MAX_HOLD_SEC;
+184:  const tp1 = mode === 'range' ? (e.tp != null ? e.tp : (risk != null ? (side === "LONG" ? entry + 1.5 * risk : entry - 1.5 * risk) : null)) : null;
+207:    const inferredTpR = a.mode === 'range' && risk > 0 && Number.isFinite(a.tp) ? Math.abs(a.tp - a.entry) / risk : 1.5;
+208:    a.policyOpts = { ...(a.policyOpts || {}), rangeTpMult: inferredTpR, trailingAtrMult: 1.2 };
+213:  return (a && a.mode !== 'range' && Number(a.peakFav || 0) >= 1.0) ? 18 * 3600 : MAX_HOLD_SEC;
+218:  const state = TradePolicy.resolveTrade({
+234:  const state = TradePolicy.resolveTrade({
+285:  if (adxV <= 20) return "range";
+286:  return adxV >= 22 ? "pattern" : "range";
+382:        const opts = { ...preset, mode: useMode, m15: F15, h1: FH1, h1Strict: STRICT, rsi: RSI_ON, rsiL: preset.rangeRsiL ?? (process.env.RSI_L ? RSI_L : (preset.rsiL ?? RSI_L)), rsiS: preset.rangeRsiS ?? (process.env.RSI_S ? RSI_S : (preset.rsiS ?? RSI_S)), adx: true, pa: false, sessionFilter: useMode === "range" ? (preset.session !== false) : !!preset.session, signalIntervalSec: 300, trailingAtrMult: 1.2 };
+390:            id: u[0], side: emitSide, entry: r.entry, sl: r.sl, rsi: r.rsi, atr: r.atr, tp: r.tp, tp1R: r.tp1R, d: u[3], mkt: mktOf(u),
+569:    openSig(row.id, row.side, execEntry, row.mode, now, { sl: execSl, tp: row.tp, d: row.d, bt: row.bt, atr: row.atr, policyOpts: { rangeTpMult: Number(row.tp1R) || Number(rowPreset.rangeTpMult) || 1.5, trailingAtrMult: 1.2 } });
+584:      "\nRSI " + fd(row.rsi, 1) + " | کندل " + ageMin + " دقیقه پیش\nخروج: " + (row.mode === "range" ? `حد سود ${fd(row.tp1R, 1)}R یا SL` : "بدون TP ثابت | تریل بعد +1R (1.2 ATR) یا واگرایی RSI"),
+593:        const tpVal = row.mode === 'range' ? (row.tp != null ? row.tp : (L ? row.entry + (Number(row.tp1R) || 1.5) * riskDist : row.entry - (Number(row.tp1R) || 1.5) * riskDist)) : '-';

@@ -48,9 +48,88 @@ function inspectCandles(candles, intervalSec) {
   return out;
 }
 
+function classifyGaps(candles, intervalSec, assetClass = "UNKNOWN") {
+  const result = {
+    total: 0,
+    marketClosed: 0,
+    sessionHolidayReview: 0,
+    unexpected: 0,
+    details: [],
+  };
+
+  if (!Array.isArray(candles) || candles.length < 2 ||
+      !Number.isFinite(intervalSec) || intervalSec <= 0) {
+    return result;
+  }
+
+  const isCrypto = String(assetClass).toUpperCase() === "CRYPTO";
+  const holidayWindow = (timestamp) => {
+    const d = new Date(timestamp * 1000);
+    const month = d.getUTCMonth() + 1;
+    const day = d.getUTCDate();
+
+    return (
+      (month === 12 && day >= 24 && day <= 26) ||
+      (month === 12 && day >= 31) ||
+      (month === 1 && day <= 2)
+    );
+  };
+
+  for (let i = 1; i < candles.length; i++) {
+    const previous = Number(candles[i - 1].time);
+    const next = Number(candles[i].time);
+    const gapSec = next - previous;
+
+    if (!Number.isFinite(gapSec) || gapSec <= intervalSec * 1.5) {
+      continue;
+    }
+
+    const previousDate = new Date(previous * 1000);
+    const nextDate = new Date(next * 1000);
+    const previousDay = previousDate.getUTCDay();
+    const nextDay = nextDate.getUTCDay();
+
+    let category = "UNEXPECTED_GAP";
+
+    if (!isCrypto) {
+      const weeklyClosure =
+        previousDay === 5 &&
+        (nextDay === 0 || nextDay === 1) &&
+        gapSec >= 36 * 3600 &&
+        gapSec <= 60 * 3600;
+
+      if (weeklyClosure) {
+        category = "MARKET_CLOSED";
+      } else if (
+        holidayWindow(previous) || holidayWindow(next)
+      ) {
+        category = "SESSION_OR_HOLIDAY_REVIEW";
+      }
+    }
+
+    result.total++;
+
+    if (category === "MARKET_CLOSED") result.marketClosed++;
+    else if (category === "SESSION_OR_HOLIDAY_REVIEW") result.sessionHolidayReview++;
+    else result.unexpected++;
+
+    result.details.push({
+      previousTime: previous,
+      nextTime: next,
+      previousUtc: previousDate.toISOString(),
+      nextUtc: nextDate.toISOString(),
+      gapSec,
+      gapHours: Number((gapSec / 3600).toFixed(3)),
+      category,
+    });
+  }
+
+  return result;
+}
+
 function inspectFile(filename, intervalSec) {
   const parsed = loadCsvDetailed(filename);
   return { ...inspectCandles(parsed.candles, intervalSec), rawRows: parsed.rawRows, invalidRows: parsed.invalidRows, duplicateRows: parsed.duplicateRows, outOfOrderInputRows: parsed.outOfOrderRows, reversedInput: parsed.reversedInput, inputOrdering: parsed.inputOrdering };
 }
 
-module.exports = { loadCsv, loadCsvDetailed, inspectCandles, inspectFile };
+module.exports = { loadCsv, loadCsvDetailed, inspectCandles, classifyGaps, inspectFile };
