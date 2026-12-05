@@ -28,7 +28,11 @@
             now: futureCandles.length ? futureCandles[futureCandles.length - 1].time : startTime
         });
         if (state.status !== "closed") return null;
-        const netR = Number(state.R) - Math.max(0, Number(costR) || 0);
+        const totalCostR = Math.max(0, Number(costR) || 0);
+        const beSlippageOffsetR = state.beExitSlippageApplied
+            ? Math.min(totalCostR, Math.max(0, Number(opts.beSlippageCostR) || 0))
+            : 0;
+        const netR = Number(state.R) - (totalCostR - beSlippageOffsetR);
         return {
             ...state,
             result: netR > 0 ? "win" : (netR < 0 ? "loss" : "flat"),
@@ -170,11 +174,15 @@
 
         const { riskDist, oneR } = risk;
 
-        // Preserve the existing spread-quality gate using the real
-        // executable BID/ASK spread, not an additional R cost.
+        // Preserve executable BID/ASK data in the final trade record.
+        // Crypto uses a single SPOT stream, so quote fields remain null.
+        const bidOpen = cryptoExecution ? null : Number(nextM5.bidOpen);
+        const askOpen = cryptoExecution ? null : Number(nextM5.askOpen);
+        const actualSpread = cryptoExecution ? null : askOpen - bidOpen;
+        const actualSpreadR = cryptoExecution ? null : actualSpread / oneR;
+
+        // Spread is a quality gate, not an additional R cost.
         if (!cryptoExecution) {
-          const actualSpread = Number(nextM5.askOpen) - Number(nextM5.bidOpen);
-          const actualSpreadR = actualSpread / oneR;
           if (
             !Number.isFinite(actualSpreadR) ||
             actualSpread < 0 ||
@@ -193,7 +201,11 @@
           tp: result.mode === 'range' ? executionTp1 : null,
           tp1: result.mode === 'range' ? executionTp1 : null,
           tp2: result.mode === 'range' ? executionTp2 : null,
-          openTime: executionTime
+          openTime: executionTime,
+          bidOpen,
+          askOpen,
+          actualSpread,
+          actualSpreadR
         };
 
 
@@ -208,10 +220,16 @@
         const futureCandles = m5.slice(from, to);
         if (!futureCandles.length) break;
 
+        const slippageCostIsInAutoCost = !hasExplicitCostR
+            && explicitCostPrice == null
+            && !(opts.costPipsBySymbol && Number(opts.costPipsBySymbol[symbol]) >= 0);
+        const beSlippagePrice = slippagePips * configuredPipSize;
         const tradeOpts = {
           ...opts,
           exitMode: opts.exitMode ?? opts.exitMethod,
           oneR,
+          beSlippagePrice,
+          beSlippageCostR: slippageCostIsInAutoCost ? beSlippagePrice / oneR : 0,
           rangeTpMult: result.mode === "range" ? 2.0 : (Number(opts.rangeTpMult) > 0 ? Number(opts.rangeTpMult) : 2.0),
         };
         const outcome = simulateTrade(

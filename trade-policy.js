@@ -444,13 +444,19 @@ function calcRSI(closes, period = 14) {
           : (askOpen < entry && askHigh >= entry);
 
         if (beStopTouched) {
+          const beSlippagePrice = Number.isFinite(Number(opts.beSlippagePrice))
+            ? Math.max(0, Number(opts.beSlippagePrice))
+            : 0;
+          const beExit = isLong ? entry - beSlippagePrice : entry + beSlippagePrice;
+          const beR = isLong ? (beExit - entry) / oneR : (entry - beExit) / oneR;
           return {
             status: 'closed',
             why: 'BE',
-            exit: entry,
+            exit: beExit,
             closeTime: bar.time,
-            R: 0,
+            R: beR,
             peakFav,
+            beExitSlippageApplied: beSlippagePrice > 0,
           };
         }
       }
