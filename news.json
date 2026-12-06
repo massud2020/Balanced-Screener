@@ -1,4 +1,143 @@
 {
-  "updated": "2026-12-06T04:44:47.037088+00:00",
-  "events": []
+  "updated": "2026-12-06T14:50:49.504637+00:00",
+  "events": [
+    {
+      "time": "2026-12-07T08:30:00-05:00",
+      "title": "ECB President-Designate Hernandez de Cos Speaks",
+      "impact": "high",
+      "currency": "EUR"
+    },
+    {
+      "time": "2026-12-07T22:30:00-05:00",
+      "title": "Cash Rate",
+      "impact": "high",
+      "currency": "AUD"
+    },
+    {
+      "time": "2026-12-07T22:30:00-05:00",
+      "title": "RBA Rate Statement",
+      "impact": "high",
+      "currency": "AUD"
+    },
+    {
+      "time": "2026-12-07T23:30:00-05:00",
+      "title": "RBA Press Conference",
+      "impact": "high",
+      "currency": "AUD"
+    },
+    {
+      "time": "2026-12-08T20:00:00-05:00",
+      "title": "Official Cash Rate",
+      "impact": "high",
+      "currency": "NZD"
+    },
+    {
+      "time": "2026-12-08T20:00:00-05:00",
+      "title": "RBNZ Monetary Policy Statement",
+      "impact": "high",
+      "currency": "NZD"
+    },
+    {
+      "time": "2026-12-08T20:00:00-05:00",
+      "title": "RBNZ Rate Statement",
+      "impact": "high",
+      "currency": "NZD"
+    },
+    {
+      "time": "2026-12-08T21:00:00-05:00",
+      "title": "RBNZ Press Conference",
+      "impact": "high",
+      "currency": "NZD"
+    },
+    {
+      "time": "2026-12-09T09:45:00-05:00",
+      "title": "BOC Rate Statement",
+      "impact": "high",
+      "currency": "CAD"
+    },
+    {
+      "time": "2026-12-09T09:45:00-05:00",
+      "title": "Overnight Rate",
+      "impact": "high",
+      "currency": "CAD"
+    },
+    {
+      "time": "2026-12-09T10:30:00-05:00",
+      "title": "BOC Press Conference",
+      "impact": "high",
+      "currency": "CAD"
+    },
+    {
+      "time": "2026-12-09T14:00:00-05:00",
+      "title": "Federal Funds Rate",
+      "impact": "high",
+      "currency": "USD"
+    },
+    {
+      "time": "2026-12-09T14:00:00-05:00",
+      "title": "FOMC Economic Projections",
+      "impact": "high",
+      "currency": "USD"
+    },
+    {
+      "time": "2026-12-09T14:00:00-05:00",
+      "title": "FOMC Statement",
+      "impact": "high",
+      "currency": "USD"
+    },
+    {
+      "time": "2026-12-09T14:30:00-05:00",
+      "title": "FOMC Press Conference",
+      "impact": "high",
+      "currency": "USD"
+    },
+    {
+      "time": "2026-12-10T03:30:00-05:00",
+      "title": "SNB Monetary Policy Assessment",
+      "impact": "high",
+      "currency": "CHF"
+    },
+    {
+      "time": "2026-12-10T03:30:00-05:00",
+      "title": "SNB Policy Rate",
+      "impact": "high",
+      "currency": "CHF"
+    },
+    {
+      "time": "2026-12-10T04:00:00-05:00",
+      "title": "SNB Press Conference",
+      "impact": "high",
+      "currency": "CHF"
+    },
+    {
+      "time": "2026-12-10T08:30:00-05:00",
+      "title": "Core CPI m/m",
+      "impact": "high",
+      "currency": "USD"
+    },
+    {
+      "time": "2026-12-10T08:30:00-05:00",
+      "title": "Core CPI y/y",
+      "impact": "high",
+      "currency": "USD"
+    },
+    {
+      "time": "2026-12-10T08:30:00-05:00",
+      "title": "CPI m/m",
+      "impact": "high",
+      "currency": "USD"
+    },
+    {
+      "time": "2026-12-10T08:30:00-05:00",
+      "title": "CPI y/y",
+      "impact": "high",
+      "currency": "USD"
+    },
+    {
+      "time": "2026-12-11T02:00:00-05:00",
+      "title": "GDP m/m",
+      "impact": "high",
+      "currency": "GBP"
+    }
+  ]
 }
