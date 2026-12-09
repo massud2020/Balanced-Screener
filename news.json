@@ -1,48 +1,6 @@
 {
-  "updated": "2026-12-09T03:00:17.461842+00:00",
+  "updated": "2026-12-09T19:37:56.556899+00:00",
   "events": [
-    {
-      "time": "2026-12-09T09:45:00-05:00",
-      "title": "BOC Rate Statement",
-      "impact": "high",
-      "currency": "CAD"
-    },
-    {
-      "time": "2026-12-09T09:45:00-05:00",
-      "title": "Overnight Rate",
-      "impact": "high",
-      "currency": "CAD"
-    },
-    {
-      "time": "2026-12-09T10:30:00-05:00",
-      "title": "BOC Press Conference",
-      "impact": "high",
-      "currency": "CAD"
-    },
-    {
-      "time": "2026-12-09T14:00:00-05:00",
-      "title": "Federal Funds Rate",
-      "impact": "high",
-      "currency": "USD"
-    },
-    {
-      "time": "2026-12-09T14:00:00-05:00",
-      "title": "FOMC Economic Projections",
-      "impact": "high",
-      "currency": "USD"
-    },
-    {
-      "time": "2026-12-09T14:00:00-05:00",
-      "title": "FOMC Statement",
-      "impact": "high",
-      "currency": "USD"
-    },
-    {
-      "time": "2026-12-09T14:30:00-05:00",
-      "title": "FOMC Press Conference",
-      "impact": "high",
-      "currency": "USD"
-    },
     {
       "time": "2026-12-10T03:30:00-05:00",
       "title": "SNB Monetary Policy Assessment",
