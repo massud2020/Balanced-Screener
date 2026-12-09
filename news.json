@@ -1,30 +1,6 @@
 {
-  "updated": "2026-12-08T17:24:50.356794+00:00",
+  "updated": "2026-12-09T03:00:17.461842+00:00",
   "events": [
-    {
-      "time": "2026-12-08T20:00:00-05:00",
-      "title": "Official Cash Rate",
-      "impact": "high",
-      "currency": "NZD"
-    },
-    {
-      "time": "2026-12-08T20:00:00-05:00",
-      "title": "RBNZ Monetary Policy Statement",
-      "impact": "high",
-      "currency": "NZD"
-    },
-    {
-      "time": "2026-12-08T20:00:00-05:00",
-      "title": "RBNZ Rate Statement",
-      "impact": "high",
-      "currency": "NZD"
-    },
-    {
-      "time": "2026-12-08T21:00:00-05:00",
-      "title": "RBNZ Press Conference",
-      "impact": "high",
-      "currency": "NZD"
-    },
     {
       "time": "2026-12-09T09:45:00-05:00",
       "title": "BOC Rate Statement",
