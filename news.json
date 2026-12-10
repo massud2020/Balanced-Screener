@@ -1,24 +1,6 @@
 {
-  "updated": "2026-12-09T19:37:56.556899+00:00",
+  "updated": "2026-12-10T11:57:53.183370+00:00",
   "events": [
-    {
-      "time": "2026-12-10T03:30:00-05:00",
-      "title": "SNB Monetary Policy Assessment",
-      "impact": "high",
-      "currency": "CHF"
-    },
-    {
-      "time": "2026-12-10T03:30:00-05:00",
-      "title": "SNB Policy Rate",
-      "impact": "high",
-      "currency": "CHF"
-    },
-    {
-      "time": "2026-12-10T04:00:00-05:00",
-      "title": "SNB Press Conference",
-      "impact": "high",
-      "currency": "CHF"
-    },
     {
       "time": "2026-12-10T08:30:00-05:00",
       "title": "Core CPI m/m",
