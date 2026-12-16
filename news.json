@@ -1,18 +1,6 @@
 {
-  "updated": "2026-12-16T08:14:39.786560+00:00",
+  "updated": "2026-12-16T20:32:51.428319+00:00",
   "events": [
-    {
-      "time": "2026-12-16T08:30:00-05:00",
-      "title": "Core Retail Sales m/m",
-      "impact": "high",
-      "currency": "USD"
-    },
-    {
-      "time": "2026-12-16T08:30:00-05:00",
-      "title": "Retail Sales m/m",
-      "impact": "high",
-      "currency": "USD"
-    },
     {
       "time": "2026-12-16T16:45:00-05:00",
       "title": "GDP q/q",
