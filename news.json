@@ -1,24 +1,6 @@
 {
-  "updated": "2026-12-17T03:50:05.976437+00:00",
+  "updated": "2026-12-17T12:02:18.705097+00:00",
   "events": [
-    {
-      "time": "2026-12-17T07:00:00-05:00",
-      "title": "Monetary Policy Summary",
-      "impact": "high",
-      "currency": "GBP"
-    },
-    {
-      "time": "2026-12-17T07:00:00-05:00",
-      "title": "MPC Official Bank Rate Votes",
-      "impact": "high",
-      "currency": "GBP"
-    },
-    {
-      "time": "2026-12-17T07:00:00-05:00",
-      "title": "Official Bank Rate",
-      "impact": "high",
-      "currency": "GBP"
-    },
     {
       "time": "2026-12-17T08:15:00-05:00",
       "title": "Main Refinancing Rate",
