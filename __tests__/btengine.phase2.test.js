@@ -11,11 +11,12 @@ describe("backtest phase 2 exit alignment (New Logic)", () => {
     expect(r).toBeNull();
   });
 
-  test("Range exits the full position at 2R", () => {
-    const bars = [{ time: 1000, high: 102.1, low: 100.2, close: 101.4 }];
-    const r = Backtest.simulateTrade("LONG", 100, 99, 102, 102, bars, 0, "range", 1000, {});
-    expect(r.why).toBe("TP");
-    expect(r.R).toBeCloseTo(2.0, 6);
+  test("Range does not use a fixed 2R take-profit", () => {
+    const bars = [{ time: 1000, open: 100, high: 102.1, low: 100.2, close: 101.4 }];
+    const r = Backtest.simulateTrade("LONG", 100, 99, 102, 102, bars, 0, "range", 1000, { oneR: 1 });
+    // One candle cannot provide the 20 closed bars required for Bollinger Middle.
+    // Crossing the former 2R target must not close the Range trade.
+    expect(r).toBeNull();
   });
 
   test("Flat trades are not classified as losses", () => {

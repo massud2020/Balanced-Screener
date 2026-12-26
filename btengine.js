@@ -24,17 +24,30 @@
     function simulateTrade(side, entry, sl, tp1, tp2, futureCandles, costR, mode = "pattern", startTime = 0, opts = {}) {
         const state = TradePolicy.resolveTrade({
             side, entry, sl, mode, bars: futureCandles,
-            startTime, maxHoldSec: opts.maxHoldSec || (6 * 3600), opts,
+            startTime, maxHoldSec: opts.maxHoldSec || (18 * 3600), opts,
             now: futureCandles.length ? futureCandles[futureCandles.length - 1].time : startTime
         });
         if (state.status !== "closed") return null;
         const totalCostR = Math.max(0, Number(costR) || 0);
-        const beSlippageOffsetR = state.beExitSlippageApplied
-            ? Math.min(totalCostR, Math.max(0, Number(opts.beSlippageCostR) || 0))
-            : 0;
-        const netR = Number(state.R) - (totalCostR - beSlippageOffsetR);
+        const grossR = Number(state.R);
+
+        if (!Number.isFinite(grossR)) {
+            throw new Error("Invalid gross R from TradePolicy");
+        }
+
+        // Fixed cost is deducted exactly once.
+        // Spread and BE slippage are not added to Net R separately.
+        const spreadCostR = 0;
+        const embeddedSlippageR = 0;
+        const netR = grossR - totalCostR;
+
         return {
             ...state,
+            grossR: +grossR.toFixed(4),
+            spreadCostR: +spreadCostR.toFixed(4),
+            embeddedSlippageR: +embeddedSlippageR.toFixed(4),
+            totalCostR: +totalCostR.toFixed(4),
+            netR: +netR.toFixed(4),
             result: netR > 0 ? "win" : (netR < 0 ? "loss" : "flat"),
             R: +netR.toFixed(4)
         };
@@ -45,7 +58,9 @@
         if (side !== "LONG" && side !== "SHORT") return null;
 
         const entry = Number(result && result.entry);
-        const sl = Number(result && result.sl);
+        const sl = Number(result && (result.mode === "range"
+            ? (result.structuralSl ?? result.sl)
+            : result.sl));
 
         if (!Number.isFinite(entry) || !Number.isFinite(sl)) return null;
 
@@ -62,10 +77,11 @@
             const oneR = Number(result && result.oneR);
             if (!Number.isFinite(oneR) || oneR <= 0) return null;
 
-            const expectedRiskDist = 2 * oneR;
-            const tolerance = Math.max(1e-10, Math.abs(expectedRiskDist) * 1e-8);
-
-            if (Math.abs(riskDist - expectedRiskDist) > tolerance) return null;
+            if (result.mode !== "range") {
+                const expectedRiskDist = 2 * oneR;
+                const tolerance = Math.max(1e-10, Math.abs(expectedRiskDist) * 1e-8);
+                if (Math.abs(riskDist - expectedRiskDist) > tolerance) return null;
+            }
 
             return { riskDist, oneR };
         }
@@ -80,33 +96,18 @@
     }
 
     function runBacktestOnSymbol(symbol, candlesM5, candlesM15, candlesH1, opts = {}) {
+  const normalizedSymbol = String(symbol || "").toUpperCase();
         const trades = [];
         let openTrade = null;
+        let rangePending = null;
+        const entryStartTime = Number(opts.entryStartTime);
+        let evaluationStarted = !(Number.isFinite(entryStartTime) && entryStartTime > 0);
         if (!Array.isArray(candlesM5) || candlesM5.length < 200) return trades;
         candlesM15 = Array.isArray(candlesM15) ? candlesM15 : [];
         candlesH1 = Array.isArray(candlesH1) ? candlesH1 : [];
 
-        const spreadPips = opts.spreadPips == null ? 1.5 : Math.max(0, Number(opts.spreadPips) || 0);
-        const commissionPips = opts.commissionPips == null ? 0.5 : Math.max(0, Number(opts.commissionPips) || 0);
-        const slippagePips = opts.slippagePips == null ? 0 : Math.max(0, Number(opts.slippagePips) || 0);
-        const totalCostPips = spreadPips + commissionPips + slippagePips;
         const signalIntervalSec = Number(opts.signalIntervalSec) > 0 ? Number(opts.signalIntervalSec) : 300;
         const maxSpreadR = Number(opts.maxSpreadR) > 0 ? Number(opts.maxSpreadR) : 0.28;
-
-        // Precompute pip/cost once (was inside loop)
-        const normalizedSymbol = String(symbol || '').toUpperCase();
-        const inferredPipSize = normalizedSymbol.endsWith("USDT") ? 1
-            : (normalizedSymbol.includes("BTC") || normalizedSymbol.includes("ETH") || normalizedSymbol.includes("SOL") ? 1
-            : (normalizedSymbol.includes("JPY") ? 0.01
-            : (["XAUUSD", "XAGUSD", "GOLD"].includes(normalizedSymbol) ? 0.1 : 0.0001)));
-        const configuredPipSize = opts.pipSizeBySymbol && Number(opts.pipSizeBySymbol[symbol]) > 0
-            ? Number(opts.pipSizeBySymbol[symbol])
-            : (Number(opts.pipSize) > 0 ? Number(opts.pipSize) : inferredPipSize);
-        const symbolCostPips = opts.costPipsBySymbol && Number(opts.costPipsBySymbol[symbol]) >= 0
-            ? Number(opts.costPipsBySymbol[symbol]) : totalCostPips;
-        const explicitCostPrice = opts.costPriceBySymbol && Number(opts.costPriceBySymbol[symbol]) >= 0
-            ? Number(opts.costPriceBySymbol[symbol]) : null;
-        const baseCostPrice = explicitCostPrice == null ? symbolCostPips * configuredPipSize : explicitCostPrice;
 
         // Work on SHALLOW COPIES so caller arrays are never destroyed.
         // Truncating .length on copies avoids O(n²) slice while keeping originals intact.
@@ -141,12 +142,29 @@
         while (i15 < m15Full && m15[i15] && Number.isFinite(Number(m15[i15].time)) && Number(m15[i15].time) <= decisionTime) i15++;
         while (iH1 < h1Full && h1[iH1] && Number.isFinite(Number(h1[iH1].time)) && Number(h1[iH1].time) <= decisionTime) iH1++;
 
+        if (!evaluationStarted && executionTime >= entryStartTime) {
+            rangePending = null;
+            evaluationStarted = true;
+        }
+
         const result = Engine.evaluate(
-            symbol, m5, m15, h1, opts, decisionTime,
+            symbol, m5, m15, h1,
+            { ...opts, __useRangePending: true, __rangePending: rangePending },
+            decisionTime,
             { m5: i + 1, m15: i15, h1: iH1 },
             indicatorCache
         );
+        if (result && result.mode === "range") rangePending = result.pendingRange || null;
+        else rangePending = null;
         if (!result || !result.side) continue;
+
+        // Warmup candles may inform indicators, but cannot create trades
+        // before the evaluation window begins.
+        if (
+            Number.isFinite(entryStartTime) &&
+            entryStartTime > 0 &&
+            executionTime < entryStartTime
+        ) continue;
 
         const cryptoExecution = /USDT|BTC|ETH|SOL|CRYPTO/i.test(normalizedSymbol);
 
@@ -191,16 +209,31 @@
         }
 
         const direction = result.side === "LONG" ? 1 : -1;
-        const executionSl = nextOpen - direction * riskDist;
-        const tp1R = result.mode === "range" ? 2.0 : (Number(result.tp1R) > 0 ? Number(result.tp1R) : 2.0);
-        const tp2R = result.mode === "range" ? 2.0 : (Number(result.tp2R) > 0 ? Number(result.tp2R) : 4.0);
-        const executionTp1 = nextOpen + direction * oneR * tp1R;
-        const executionTp2 = nextOpen + direction * oneR * tp2R;
+        const isRangeTrade = result.mode === "range";
+        const executionSl = isRangeTrade
+          ? Number(result.structuralSl ?? result.sl)
+          : nextOpen - direction * riskDist;
+        const executionTp1 = isRangeTrade
+          ? null
+          : nextOpen + direction * oneR * (Number(result.tp1R) > 0 ? Number(result.tp1R) : 2.0);
+        const executionTp2 = isRangeTrade
+          ? null
+          : nextOpen + direction * oneR * (Number(result.tp2R) > 0 ? Number(result.tp2R) : 4.0);
+        const targetSideOpen = isRangeTrade && !cryptoExecution
+          ? (result.side === "LONG" ? Number(nextM5.bidOpen) : Number(nextM5.askOpen))
+          : nextOpen;
+        const invalidRangeEntry = isRangeTrade && (
+          !Number.isFinite(executionSl) ||
+          !Number.isFinite(targetSideOpen) ||
+          (result.side === "LONG" ? executionSl >= nextOpen : executionSl <= nextOpen)
+        );
+        if (invalidRangeEntry) continue;
         const executionResult = {
           ...result, entry: nextOpen, sl: executionSl,
-          tp: result.mode === 'range' ? executionTp1 : null,
-          tp1: result.mode === 'range' ? executionTp1 : null,
-          tp2: result.mode === 'range' ? executionTp2 : null,
+          structuralSl: isRangeTrade ? Number(result.structuralSl ?? result.sl) : (result.structuralSl ?? null),
+          tp: null,
+          tp1: null,
+          tp2: isRangeTrade ? null : executionTp2,
           openTime: executionTime,
           bidOpen,
           askOpen,
@@ -209,28 +242,20 @@
         };
 
 
-        const hasExplicitCostR = opts.costR != null &&
-          Number.isFinite(Number(opts.costR)) && Number(opts.costR) >= 0;
-        const costR = hasExplicitCostR ? Number(opts.costR) : baseCostPrice / oneR;
-        // maxSpreadR is a spread-quality gate, not a cap on experimental cost scenarios.
-        if (!hasExplicitCostR && costR > maxSpreadR) continue;
-
+        // Fixed execution cost: exactly 0.20R, deducted once in simulateTrade.
+        const costR = 0.20;
         const from = Math.max(0, i - 100);
         const to = Math.min(m5Full, i + 501);
         const futureCandles = m5.slice(from, to);
         if (!futureCandles.length) break;
 
-        const slippageCostIsInAutoCost = !hasExplicitCostR
-            && explicitCostPrice == null
-            && !(opts.costPipsBySymbol && Number(opts.costPipsBySymbol[symbol]) >= 0);
-        const beSlippagePrice = slippagePips * configuredPipSize;
         const tradeOpts = {
           ...opts,
           exitMode: opts.exitMode ?? opts.exitMethod,
           oneR,
-          beSlippagePrice,
-          beSlippageCostR: slippageCostIsInAutoCost ? beSlippagePrice / oneR : 0,
-          rangeTpMult: result.mode === "range" ? 2.0 : (Number(opts.rangeTpMult) > 0 ? Number(opts.rangeTpMult) : 2.0),
+          initialAtr: executionResult.atr,
+          entrySpreadPrice: actualSpread,
+          ...(isRangeTrade ? { rangeBbPeriod: 20 } : {}),
         };
         const outcome = simulateTrade(
           executionResult.side, executionResult.entry, executionResult.sl, executionResult.tp1,
@@ -275,20 +300,106 @@
     }
 
     function applyPortfolioConstraints(trades, options = {}) {
-        const maxOpenPositions = Number.isInteger(options.maxOpenPositions) && options.maxOpenPositions > 0 ? options.maxOpenPositions : 3;
+        const maxOpenPositions = Number.isInteger(options.maxOpenPositions) && options.maxOpenPositions > 0 ? options.maxOpenPositions : 5;
         const maxPerCorrelationGroup = Number.isInteger(options.maxPerCorrelationGroup) && options.maxPerCorrelationGroup > 0 ? options.maxPerCorrelationGroup : 1;
-        const selected = [], active = [];
-        const ordered = [...(trades || [])].sort((a, b) => (a.openTime || 0) - (b.openTime || 0) || (Number(b.scorePercent) || 0) - (Number(a.scorePercent) || 0) || (a.closeTime || 0) - (b.closeTime || 0));
-        for (const trade of ordered) {
+        const maxPerDirection = Number.isInteger(options.maxPerDirection) && options.maxPerDirection > 0 ? options.maxPerDirection : 3;
+        const maxDailyNetR = Number.isFinite(Number(options.maxDailyNetR)) ? Number(options.maxDailyNetR) : -3;
+        const timeZone = options.timeZone || "Asia/Tehran";
+        const selected = [];
+        const blocked = [];
+        const active = [];
+
+        const dayKey = (timestamp) => {
+            const parts = new Intl.DateTimeFormat("en-CA", {
+                timeZone,
+                year: "numeric",
+                month: "2-digit",
+                day: "2-digit"
+            }).formatToParts(new Date(Number(timestamp) * 1000));
+            const values = {};
+            for (const part of parts) values[part.type] = part.value;
+            return values.year + "-" + values.month + "-" + values.day;
+        };
+
+        const directionOf = (trade) => {
+            const side = String(trade.side || trade.dir || "").toUpperCase();
+            return side === "LONG" || side === "BUY" ? "LONG" :
+                side === "SHORT" || side === "SELL" ? "SHORT" : "UNKNOWN";
+        };
+
+        const modeRank = (trade) => {
+            const mode = String(trade.mode || trade.pattern || "").toLowerCase();
+            return mode === "pattern" || mode === "trend" ? 0 :
+                mode === "range" ? 1 : 2;
+        };
+
+        const rawScore = (trade) => {
+            const value = Number(trade.score ?? trade.pass ?? 0);
+            return Number.isFinite(value) ? value : 0;
+        };
+
+        const compareSameTime = (a, b) =>
+            (Number(b.scorePercent) || 0) - (Number(a.scorePercent) || 0) ||
+            modeRank(a) - modeRank(b) ||
+            rawScore(b) - rawScore(a) ||
+            (String(a.symbol).toUpperCase() === "BTCUSDT" ? -1 : 0) -
+                (String(b.symbol).toUpperCase() === "BTCUSDT" ? -1 : 0);
+
+        const indexed = (trades || []).map((trade, index) => ({ trade, index }));
+        indexed.sort((a, b) => {
+            const timeDiff = (Number(a.trade.openTime) || 0) - (Number(b.trade.openTime) || 0);
+            return timeDiff || compareSameTime(a.trade, b.trade) || a.index - b.index;
+        });
+
+        for (const item of indexed) {
+            const trade = item.trade;
             const openTime = Number(trade.openTime) || 0;
-            for (let i = active.length - 1; i >= 0; i--) if (active[i].closeTime < openTime) active.splice(i, 1);
+
+            for (let i = active.length - 1; i >= 0; i--) {
+                if (Number(active[i].closeTime) < openTime) active.splice(i, 1);
+            }
+
+            const day = dayKey(openTime);
+            const closedToday = selected.filter(t =>
+                Number(t.closeTime) <= openTime &&
+                dayKey(Number(t.closeTime)) === day
+            );
+            const dailyNetR = closedToday.reduce((sum, t) => sum + (Number(t.R) || 0), 0);
+
+            const groups = Engine.getCorrelationGroups
+                ? Engine.getCorrelationGroups(trade.symbol) : [];
             const sameSymbol = active.some(t => t.symbol === trade.symbol);
-            const groups = Engine.getCorrelationGroups ? Engine.getCorrelationGroups(trade.symbol) : [];
-            const sameGroup = groups.some(group => active.filter(t => (Engine.getCorrelationGroups ? Engine.getCorrelationGroups(t.symbol) : []).includes(group)).length >= maxPerCorrelationGroup);
-            if (sameSymbol || sameGroup || active.length >= maxOpenPositions) continue;
-            selected.push(trade); active.push(trade);
+            const sameGroup = groups.some(group => {
+                const groupCount = active.filter(t => {
+                    const otherGroups = Engine.getCorrelationGroups
+                        ? Engine.getCorrelationGroups(t.symbol) : [];
+                    return otherGroups.includes(group);
+                }).length;
+                return groupCount >= maxPerCorrelationGroup;
+            });
+
+            const direction = directionOf(trade);
+            const sameDirection = active.filter(t => directionOf(t) === direction);
+
+            let reason = null;
+            if (dailyNetR <= maxDailyNetR) reason = "daily_loss_limit";
+            else if (sameSymbol) reason = "same_symbol";
+            else if (sameGroup) reason = "correlation_group";
+            else if (active.length >= maxOpenPositions) reason = "max_open_positions";
+            else if (sameDirection.length >= maxPerDirection) reason = "max_per_direction";
+
+            if (reason) {
+                blocked.push({ trade, reason, dailyNetR });
+                continue;
+            }
+
+            selected.push(trade);
+            active.push(trade);
         }
-        return selected;
+
+        return options.returnDetails === true
+            ? { selected, blocked }
+            : selected;
     }
 
     return { runBacktestOnSymbol, calculateStats, isMarketOpen, simulateTrade, applyPortfolioConstraints, getBacktestRisk };

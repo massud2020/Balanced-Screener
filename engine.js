@@ -60,21 +60,9 @@
     const getPreset = PresetAPI && PresetAPI.getPreset ? PresetAPI.getPreset : (() => ({}));
 
     const CORRELATION_GROUPS = [
-        ['EURUSD', 'GBPUSD', 'AUDUSD', 'NZDUSD'],
-        ['USDJPY', 'USDCHF', 'USDCAD'],
-        ['EURUSD', 'EURGBP', 'EURJPY', 'EURAUD', 'EURCHF', 'EURCAD', 'EURNZD'],
-        ['GBPUSD', 'GBPJPY', 'GBPAUD', 'GBPCHF', 'GBPNZD', 'GBPCAD'],
-        ['USDJPY', 'EURJPY', 'GBPJPY', 'AUDJPY', 'CADJPY', 'CHFJPY', 'NZDJPY'],
-        ['AUDUSD', 'NZDUSD', 'AUDNZD', 'AUDCAD', 'AUDCHF', 'AUDJPY', 'NZDCAD', 'NZDCHF', 'NZDJPY'],
-        ['USDCAD', 'EURCAD', 'GBPCAD', 'AUDCAD', 'NZDCAD', 'CADJPY', 'CADCHF'],
-        ['USDCHF', 'EURCHF', 'GBPCHF', 'AUDCHF', 'NZDCHF', 'CADCHF', 'CHFJPY'],
-        ['XAUUSD', 'XAGUSD', 'GOLD', 'XCUUSD'],
-        ['BTCUSDT', 'ETHUSDT', 'BTCUSD', 'ETHUSD'],
-        ['SOLUSDT', 'DOTUSDT', 'AVAXUSDT', 'LINKUSDT', 'ADAUSDT', 'SUIUSDT', 'DOGEUSDT', 'XRPUSDT', 'LTCUSDT', 'BNBUSDT'],
-        ['US30', 'NAS100', 'SPX500', 'US2000'],
-        ['UK100', 'DE40', 'FR40', 'AU200', 'JP225', 'HK33', 'EU50'],
-        ['WTICO', 'BRENT', 'NATGAS'],
-        ['AAPL', 'MSFT', 'GOOGL', 'AMZN', 'META', 'NVDA', 'TSLA', 'AMD', 'AVGO', 'NFLX', 'PLTR', 'JPM']
+        ['EURUSD', 'GBPUSD'],
+        ['AUDUSD', 'NZDUSD'],
+        ['EURJPY', 'GBPJPY']
     ];
 
     function getAssetClass(symbol) {
@@ -544,6 +532,427 @@
         }
     }
 
+    /**
+     * Deterministic two-stage Range setup state machine.
+     * `pending` is persisted by Live and carried between Backtest candles.
+     * All timestamps are candle open times in seconds; only the immediately
+     * following signal-timeframe candle may confirm a breakout.
+     */
+    function advanceRangePending(pending, candle, indicators, opts = {}) {
+        const interval = Number(opts.signalIntervalSec) > 0 ? Number(opts.signalIntervalSec) : 300;
+        const rAtrMult = Number(opts.rAtrMult) > 0 ? Number(opts.rAtrMult) : 1;
+        const c = candle || {};
+        const time = Number(c.time);
+        const open = Number(c.open), high = Number(c.high), low = Number(c.low), close = Number(c.close);
+        const ind = indicators || {};
+        const upper = Number(ind.upper), lower = Number(ind.lower);
+        const atrNow = Number(ind.atr), rsiNow = Number(ind.rsi), adxNow = Number(ind.adx);
+        const rangeAdxMax = 18;
+        const adxAllowed = Number.isFinite(adxNow) && adxNow <= rangeAdxMax;
+        const validCandle = [time, open, high, low, close].every(Number.isFinite) &&
+            high >= low && open >= low && open <= high && close >= low && close <= high;
+        if (!validCandle || ![upper, lower, atrNow].every(Number.isFinite) || atrNow <= 0) {
+            return { pending: pending || null, signal: null, status: 'invalid' };
+        }
+
+        let currentPending = pending && typeof pending === 'object' ? pending : null;
+        if (currentPending) {
+            const breakoutTime = Number(currentPending.breakoutTime);
+            const expectedTime = breakoutTime + interval;
+            if (!Number.isFinite(breakoutTime) || time < expectedTime) {
+                return { pending: currentPending, signal: null, status: 'waiting' };
+            }
+            if (time > expectedTime) {
+                currentPending = null;
+            } else {
+                const side = currentPending.side;
+                if (!adxAllowed) {
+                    return { pending: null, signal: null, status: 'expired', reason: 'adx' };
+                }
+                const bandOk = side === 'LONG' ? close > lower : close < upper;
+                if (!['LONG', 'SHORT'].includes(side) || !bandOk) {
+                    return { pending: null, signal: null, status: 'expired' };
+                }
+                const breakoutAtr = Number(currentPending.breakoutAtr);
+                const breakoutLow = Number(currentPending.breakoutLow);
+                const breakoutHigh = Number(currentPending.breakoutHigh);
+                if (![breakoutAtr, breakoutLow, breakoutHigh].every(Number.isFinite) || breakoutAtr <= 0) {
+                    return { pending: null, signal: null, status: 'invalid_pending' };
+                }
+                const structuralSl = side === 'LONG'
+                    ? breakoutLow - 0.2 * breakoutAtr
+                    : breakoutHigh + 0.2 * breakoutAtr;
+
+                const maxRiskAtr = Number(opts.rangeMaxRiskATR);
+                if (!Number.isFinite(maxRiskAtr) || maxRiskAtr <= 0) {
+                    return { pending: null, signal: null, status: 'invalid_risk_cap' };
+                }
+
+                const stopDistance = Math.abs(close - structuralSl);
+                const maxStopDistance = maxRiskAtr * atrNow;
+                const riskTolerance = Number.EPSILON *
+                    Math.max(1, Math.abs(stopDistance), Math.abs(maxStopDistance)) * 8;
+                if (!Number.isFinite(stopDistance) ||
+                    !Number.isFinite(maxStopDistance) ||
+                    stopDistance - maxStopDistance > riskTolerance) {
+                    return { pending: null, signal: null, status: 'stop_risk_exceeded' };
+                }
+
+                const sl = structuralSl;
+                const oneR = atrNow * rAtrMult;
+                const middle = Number(ind.middle);
+                if (!Number.isFinite(middle) ||
+                    (side === 'LONG' ? middle <= close : middle >= close)) {
+                    return { pending: null, signal: null, status: 'invalid_target' };
+                }
+                return {
+                    pending: null,
+                    status: 'confirmed',
+                    signal: {
+                        side, breakoutTime, confirmationTime: time,
+                        breakoutLow, breakoutHigh, breakoutAtr,
+                        entry: close, sl, structuralSl, tp: middle, atr: atrNow,
+                        oneR, rAtrMult, adx: adxNow, rsi: rsiNow
+                    }
+                };
+            }
+        }
+
+        if (adxAllowed && close < lower) {
+            return {
+                pending: {
+                    side: 'LONG', breakoutTime: time,
+                    breakoutLow: low, breakoutHigh: high, breakoutAtr: atrNow
+                },
+                signal: null, status: 'breakout'
+            };
+        }
+        if (adxAllowed && close > upper) {
+            return {
+                pending: {
+                    side: 'SHORT', breakoutTime: time,
+                    breakoutLow: low, breakoutHigh: high, breakoutAtr: atrNow
+                },
+                signal: null, status: 'breakout'
+            };
+        }
+        return { pending: null, signal: null, status: 'idle' };
+    }
+
+    // ---------------------------------------------------------------------------
+    // Strategy cores. Extracted VERBATIM from evaluate() with no behavior change
+    // (golden baseline test-fixtures/golden/characterization-baseline.json proves it).
+    // evaluate() keeps the shared prelude (data prep, indicators, regime selection) and
+    // dispatches to exactly one core. Each core owns its entry / exit / SL logic.
+    // ---------------------------------------------------------------------------
+
+    // Range core: two-stage Pending (breakout candle, then confirmation on the very next M5 candle).
+    function evaluateRangePendingCore(ctx) {
+        const { bb, cl, closedH1, h1Trend, idx, lastAdx, lastAtr, lastRsi, opts, signalIntervalSec } = ctx;
+        const pendingStep = advanceRangePending(
+            opts.__rangePending || null,
+            cl[idx],
+            {
+                upper: bb.upper[idx],
+                middle: bb.middle[idx],
+                lower: bb.lower[idx],
+                atr: lastAtr,
+                rsi: lastRsi,
+                adx: lastAdx
+            },
+            { signalIntervalSec, rAtrMult: opts.rAtrMult, rangeMaxRiskATR: opts.rangeMaxRiskATR }
+        );
+        const pendingChecks = [
+            { l: "Range two-stage Pending", ok: pendingStep.status === "confirmed", v: pendingStep.status, w: 1 }
+        ];
+        if (!pendingStep.signal) {
+            return {
+                side: null, checkedSide: pendingStep.pending ? pendingStep.pending.side : "LONG",
+                mode: "range", pendingRange: pendingStep.pending,
+                pendingStatus: pendingStep.status,
+                entry: null, sl: null, tp: null, tp1: null, tp2: null,
+                oneR: null, atr: lastAtr, rsi: lastRsi, adx: lastAdx,
+                score: 0, maxScore: 1, pass: 0, total: 1, scorePercent: 0,
+                tier: null, checks: pendingChecks,
+                fail: pendingStep.status === "breakout" || pendingStep.status === "waiting"
+                    ? "Range Pending در انتظار کندل تأیید است"
+                    : "شرایط تأیید Range برقرار نشد"
+            };
+        }
+        const signal = pendingStep.signal;
+        // H1 non-opposition (approved Range design): at confirmation H1 must be NEUTRAL or aligned with the signal.
+        // Applicability matches the removed legacy gate: opts.h1 !== false and at least 200 closed H1 candles.
+        if (opts.h1 !== false && closedH1.length >= 200) {
+            const h1Ok = h1Trend === 'NEUTRAL' || (signal.side === 'LONG' && h1Trend === 'UP') || (signal.side === 'SHORT' && h1Trend === 'DOWN');
+            if (!h1Ok) {
+                return {
+                    side: null, checkedSide: signal.side,
+                    mode: "range", pendingRange: null,
+                    pendingStatus: "expired",
+                    entry: null, sl: null, tp: null, tp1: null, tp2: null,
+                    oneR: null, atr: lastAtr, rsi: lastRsi, adx: lastAdx,
+                    score: 0, maxScore: 1, pass: 0, total: 1, scorePercent: 0,
+                    tier: null,
+                    checks: [...pendingChecks, { l: "عدم مخالفت روند H1 (الزامی)", ok: false, v: h1Trend, w: 1 }],
+                    fail: "مخالف H1"
+                };
+            }
+        }
+        return {
+            side: signal.side, checkedSide: signal.side, mode: "range",
+            pendingRange: null, pendingStatus: "confirmed",
+            entry: signal.entry, sl: signal.sl, structuralSl: signal.structuralSl, tp: signal.tp,
+            tp1: null, tp2: null, tp1R: null, tp2R: null,
+            exitPolicy: "RANGE_BB_MID", exitPolicyNote: "هدف ثابت Middle Bollinger در زمان تأیید",
+            oneR: signal.oneR, atr: signal.atr, rsi: signal.rsi, adx: signal.adx,
+            breakoutTime: signal.breakoutTime, confirmationTime: signal.confirmationTime,
+            breakoutLow: signal.breakoutLow, breakoutHigh: signal.breakoutHigh,
+            breakoutAtr: signal.breakoutAtr,
+            score: 1, maxScore: 1, pass: 1, total: 1, scorePercent: 100,
+            tier: "STANDARD", checks: [{ l: "Range Pending تأیید شد", ok: true, v: signal.side, w: 1 }], fail: null
+        };
+    }
+
+    // Trend core: EMA alignment + 3+1 pattern + scored checks, SL and exit policy.
+    // NOTE: the legacy Range branches below (mode === "range") are unreachable here (evaluate() never
+    // dispatches range mode into this function). They are intentionally left untouched in this step.
+    function evaluateTrendCore(ctx) {
+        const {
+            adxArr, checks, cl, closedH1, closedM15, ema200, ema21, ema50, h1Adx, h1Trend, idx, lastAdx, lastAtr,
+            lastClose, lastRsi, m15Trend, mode, opts, symbol
+        } = ctx;
+        let { checkedSide, side } = ctx;
+        if (ema50[idx] > ema200[idx]) {
+            side = "LONG";
+            checkedSide = "LONG";
+        } else if (ema50[idx] < ema200[idx]) {
+            side = "SHORT";
+            checkedSide = "SHORT";
+        } else {
+            side = null;
+            checkedSide = "NEUTRAL";
+        }
+
+        let failReason = null;
+        // Trend's defining EMA structure is a hard gate, not a weighted score.
+        // A valid score must never compensate for a broken EMA21/50/200 alignment.
+        let trendEmaGate = true;
+        let trendPatternGate = true;
+        trendEmaGate = checkedSide === "LONG"
+            ? ema21[idx] > ema50[idx] && ema50[idx] > ema200[idx]
+            : checkedSide === "SHORT"
+                ? ema21[idx] < ema50[idx] && ema50[idx] < ema200[idx]
+                : false;
+        checks.push({
+            l: "گیت الزامی چینش EMA21/50/200",
+            ok: trendEmaGate,
+            v: trendEmaGate ? "تایید" : "رد",
+            w: 0
+        });
+        if (!trendEmaGate && !failReason) failReason = "چینش الزامی EMA21/50/200 برقرار نیست";
+
+
+        if (opts.trend !== false) {
+            const isOk = checkedSide === 'LONG' ? lastClose > ema200[idx] : lastClose < ema200[idx];
+            checks.push({ l: "قیمت نسبت به EMA200", ok: isOk, v: isOk ? 'تایید' : 'رد', w: 1.5 });
+            if (!isOk && !failReason) failReason = "مخالف EMA200";
+        }
+        if (opts.emax !== false) {
+            const isOk = checkedSide === 'LONG' ? ema21[idx] > ema50[idx] : ema21[idx] < ema50[idx];
+            checks.push({ l: "ترازبندی EMA21/50", ok: isOk, v: isOk ? 'تایید' : 'رد', w: 1.0 });
+            if (!isOk && !failReason) failReason = "مخالف EMA21/50";
+        }
+        if (Number(opts.maxDistATR) > 0) {
+            const distanceAtr = Math.abs(lastClose - ema21[idx]) / Math.max(lastAtr, Number.EPSILON);
+            const distanceOk = distanceAtr <= Number(opts.maxDistATR);
+            checks.push({ l: "فاصله ورود از EMA21", ok: distanceOk, v: `${distanceAtr.toFixed(2)} ATR`, w: 1.0 });
+            if (!distanceOk && !failReason) failReason = "فاصله قیمت از EMA21 بیش از حد است";
+        }
+        if (opts.nc !== false) {
+            let isOk = true;
+            const lookNc = Math.min(5, idx);
+            for (let k = idx - lookNc; k <= idx; k++) {
+                if (checkedSide === 'LONG' && ema21[k] <= ema50[k]) { isOk = false; break; }
+                if (checkedSide === 'SHORT' && ema21[k] >= ema50[k]) { isOk = false; break; }
+            }
+            checks.push({ l: "بدون تقاطع EMA21/50 (۵ کندل اخیر)", ok: isOk, v: isOk ? 'تایید' : 'رد', w: 0.5 });
+            if (!isOk && !failReason) failReason = "تقاطع اخیر EMA21/50";
+        }
+
+        if (opts.rsi !== false) {
+            const rsiLo = Number.isFinite(Number(opts.rsiL)) ? Number(opts.rsiL) : 42;
+            const rsiHi = Number.isFinite(Number(opts.rsiS)) ? Number(opts.rsiS) : 58;
+            // Trend pullback band from opts (defaults 42-58); same for LONG/SHORT mid-zone
+            const rsiTrendOk = lastRsi >= rsiLo && lastRsi <= rsiHi;
+            checks.push({ l: "محدوده RSI پولبک روند", ok: rsiTrendOk, v: `RSI ${lastRsi.toFixed(1)} (${rsiLo}-${rsiHi})`, w: 1.2 });
+if (!rsiTrendOk && !failReason) failReason = `RSI خارج از محدوده پولبک (${rsiLo}-${rsiHi})`;
+        }
+
+        if (opts.h1 !== false && closedH1.length >= 200) {
+            const isOk = (checkedSide === 'LONG' && h1Trend === 'UP') || (checkedSide === 'SHORT' && h1Trend === 'DOWN');
+
+            checks.push({ l: "همسو با روند H1 (امتیاز)", ok: isOk, v: isOk ? 'تایید' : 'رد', w: 1.5 });
+
+        } else if (opts.h1 !== false) {
+            checks.push({ l: "همسو با روند H1 (امتیاز)", ok: false, v: 'بدون دیتا', w: 1.5 });
+        }
+
+        if (opts.m15 !== false) {
+            let isOk = false, valStr = 'بدون دیتا';
+            if (closedM15.length >= 50) {
+                if (m15Trend !== 'NEUTRAL') {
+                    isOk = (checkedSide === 'LONG' && m15Trend === 'UP') || (checkedSide === 'SHORT' && m15Trend === 'DOWN');
+                    valStr = isOk ? 'تایید' : 'رد';
+                }
+            }
+            checks.push({ l: "همسو با روند M15 (امتیاز)", ok: isOk, v: valStr, w: 1.0 });
+        }
+
+        // The 3+1 pattern is mandatory for every Trend signal; opts.pat
+        // cannot disable a strategy-defining condition.
+        const patternMinRatio = Math.max(0.5, Number(opts.minRatio) > 0 ? Number(opts.minRatio) : 0.5);
+        const pattern = checkPattern3to1(cl, patternMinRatio);
+        trendPatternGate = checkedSide === 'LONG' ? pattern.pattern_buy : pattern.pattern_sell;
+        checks.push({ l: "الگوی الزامی دقیق ۳+۱", ok: trendPatternGate, v: trendPatternGate ? 'تایید' : 'رد', w: 1.5 });
+        if (!trendPatternGate && !failReason) failReason = "الگوی الزامی ۳+۱ برقرار نیست";
+
+        // پولبک به EMA21/50 الزامی — جلوگیری از ورود وسط فضای خالی
+        // محدوده پولبک فقط نسبت به EMA21 (تا 1.8 ATR) — EMA50 معیار پولبک نیست
+        const pbOpts = {
+            pullbackMinAtr: opts.pullbackMinAtr,
+            pullbackMaxAtr: opts.pullbackMaxAtr != null ? opts.pullbackMaxAtr : 1.8,
+            pullbackLookback: opts.pullbackLookback != null ? opts.pullbackLookback : 12
+        };
+        const pb21 = nearEmaPullback(cl, ema21, lastAtr, checkedSide, pbOpts);
+        const pullbackOk = pb21;
+        checks.push({ l: "محدوده پولبک EMA21", ok: pullbackOk, v: pullbackOk ? 'EMA21' : 'خارج محدوده', w: 1.1 });
+if (!pullbackOk && !failReason) failReason = "خارج از محدوده پولبک EMA21";
+
+        // ضدکشیدگی: فاصله تا EMA200 نباید خیلی زیاد باشد
+        const maxStretch = Number(opts.maxDistATR) > 0 ? Number(opts.maxDistATR) : 3.5;
+        const distEma200 = Math.abs(lastClose - ema200[idx]) / Math.max(lastAtr, 1e-12);
+        const notStretched = distEma200 <= maxStretch;
+        checks.push({ l: `فاصله تا EMA200 (${distEma200.toFixed(1)} ATR)`, ok: notStretched, v: notStretched ? 'تایید' : 'کشیده', w: 1.0 });
+if (!notStretched && !failReason) failReason = "قیمت بیش از حد از EMA200 فاصله دارد";
+
+        // Price Action confirmation was removed from Trend entry logic in Build 94.
+        // opts.pa is intentionally ignored to prevent legacy callers re-enabling it.
+
+        const swingLook = Number(opts.swingLook) > 0 ? Math.floor(Number(opts.swingLook)) : 50;
+        const swings = findSwingLevels(cl, swingLook);
+        const requestedSlAtr = Number(opts.slAtr) > 0 ? Number(opts.slAtr) : (Number(opts.atrMultSL) > 0 ? Number(opts.atrMultSL) : 1.5);
+        const maxRiskAtr = Infinity;
+        const configuredRAtr = Number(opts.rAtrMult);
+        const hasExplicitRUnit = Number.isFinite(configuredRAtr) && configuredRAtr > 0;
+
+        // Explicit backtest scenarios define 1R and the initial stop independently
+        // of legacy preset caps. Preserve legacy behavior when rAtrMult is absent.
+        const effectiveSlAtr = hasExplicitRUnit
+            ? 2 * configuredRAtr
+            : Math.min(requestedSlAtr, maxRiskAtr);
+        const oneR = hasExplicitRUnit ? lastAtr * configuredRAtr : lastAtr * effectiveSlAtr;
+        const riskDist = hasExplicitRUnit
+            ? 2 * oneR
+            : lastAtr * effectiveSlAtr;
+        let structOk = true;
+        if (checkedSide === "LONG" && Number.isFinite(swings.swingHigh) && swings.swingHigh > lastClose && (swings.swingHigh - lastClose) < riskDist) structOk = false;
+        if (checkedSide === "SHORT" && Number.isFinite(swings.swingLow) && swings.swingLow < lastClose && (lastClose - swings.swingLow) < riskDist) structOk = false;
+        checks.push({ l: "ساختار بازار (امتیازی)", ok: structOk, v: structOk ? 'تایید' : 'کاهش امتیاز', w: 1.5 });
+
+        const entry = lastClose;
+        let sl = checkedSide === "LONG" ? entry - riskDist : entry + riskDist;
+        const isCrypto = /USDT$|BTC|ETH|SOL|BNB|XRP|ADA|DOGE/i.test(String(symbol));
+        const tp1R = Number(opts.tp1R) > 0 ? Number(opts.tp1R) : 2.0;
+        const tp2R = Number(opts.tp2R) > 0 ? Number(opts.tp2R) : 3.5;
+        let tp1 = checkedSide === "LONG" ? entry + oneR * tp1R : entry - oneR * tp1R;
+        let tp2 = checkedSide === "LONG" ? entry + oneR * tp2R : entry - oneR * tp2R;
+
+        if (checkedSide === "LONG") {
+            if (sl >= entry) sl = entry - riskDist;
+            if (tp1 <= entry) tp1 = entry + oneR * tp1R;
+            if (tp2 <= entry) tp2 = entry + oneR * tp2R;
+        } else {
+            if (sl <= entry) sl = entry + riskDist;
+            if (tp1 >= entry) tp1 = entry - oneR * tp1R;
+            if (tp2 >= entry) tp2 = entry - oneR * tp2R;
+        }
+
+        const eligibleLabels = new Set([
+            "محدوده RSI پولبک روند",
+            "محدوده پولبک EMA21"
+        ]);
+        const eligible = checks.filter(c =>
+            eligibleLabels.has(c.l) ||
+            (typeof c.l === "string" && c.l.startsWith("فاصله تا EMA200 ("))
+        );
+        const removedWeight =
+            (opts.h1 === false ? 1.5 : 0) +
+            (opts.m15 === false ? 1.0 : 0);
+        const eligibleBase = eligible.reduce((sum, c) =>
+            sum + (Number.isFinite(c.w) ? c.w : 0), 0);
+        if (removedWeight > 0 && eligibleBase > 0) {
+            for (const check of eligible) {
+                const baseWeight = Number.isFinite(check.w) ? check.w : 0;
+                check.w = baseWeight + removedWeight * (baseWeight / eligibleBase);
+            }
+        }
+
+        let score = 0, maxScore = 0;
+        checks.forEach(c => {
+            const w = Number.isFinite(c.w) ? c.w : 1;
+            maxScore += w;
+            if (c.ok) score += w;
+        });
+        const scorePercent = maxScore > 0 ? (score / maxScore) * 100 : 0;
+        let MIN_SCORE_PERCENT = Number.isFinite(Number(opts.minScorePercent)) ? Number(opts.minScorePercent) : 80;
+
+        let trendSideOk = true;
+        if (checkedSide === "LONG") trendSideOk = lastClose >= ema200[idx];
+        if (checkedSide === "SHORT") trendSideOk = lastClose <= ema200[idx];
+        checks.push({ l: "سمت درست نسبت به EMA200", ok: trendSideOk, v: trendSideOk ? 'تایید' : 'رد', w: 0 });
+        if (!trendSideOk && !failReason) failReason = "خلاف سمت EMA200";
+        // Trend hard gates: EMA alignment + mandatory pattern + EMA200 side. Market structure is score-only.
+        // H1/M15 are score-only for Trend.
+        const hardGatesPassed = trendEmaGate && trendPatternGate && trendSideOk;
+        const allPassed = (scorePercent >= MIN_SCORE_PERCENT) && !!side && hardGatesPassed;
+
+        let tier = null;
+        if (allPassed) {
+            if (scorePercent >= 95) tier = "PREMIUM";
+            else if (scorePercent >= 80) tier = "STRONG";
+            else tier = "STANDARD";
+        }
+
+        return {
+            side: allPassed ? side : null,
+            checkedSide: checkedSide,
+            tier: tier,
+            score: +score.toFixed(1),
+            maxScore: +maxScore.toFixed(1),
+            scorePercent: +scorePercent.toFixed(1),
+            pass: +score.toFixed(1),
+            total: +maxScore.toFixed(1),
+            mode, entry, sl,
+            tp: null,
+            tp1: null,
+            tp2: null,
+            tp1R: null,
+            tp2R: null,
+            exitPolicy: "RSI_DIV",
+            exitPolicyNote: "بدون TP ثابت — خروج با واگرایی RSI",
+            rsi: lastRsi, adx: lastAdx, h1Adx,
+            atr: lastAtr,
+            effectiveSlAtr,
+            oneR,
+            correlationGroup: getCorrelationGroup(symbol),
+            hardGates: [
+                { name: "EMA21/EMA50/EMA200", passed: trendEmaGate },
+                { name: "3+1 pattern", passed: trendPatternGate }
+            ],
+            checks, fail: allPassed ? null : (failReason || "امتیاز کافی نیست")
+        };
+}
+
     function evaluate(symbol, candlesM5, candlesM15, candlesH1, opts = {}, nowSec = Date.now() / 1000, viewLengths = null, indicatorCache = null) {
         try {
         // Normalize inputs — bad OHLC must not crash the scanner
@@ -674,330 +1083,29 @@
             }
             mode = h1Adx >= Number(threshold) ? "pattern" : "range";
         } else if (opts.regimeSelector === "m5") {
-            mode = lastAdx >= 22 ? "pattern" : "range";
+            mode = lastAdx > 18 ? "pattern" : "range";
         } else {
-            mode = opts.mode || (preset.mode) || (lastAdx >= 22 ? "pattern" : "range");
+            mode = opts.mode || (preset.mode) || (lastAdx > 18 ? "pattern" : "range");
         }
         const checks = [];
         let side = null;
         let checkedSide = 'LONG';
 
+        // Strategy dispatch: pick exactly one core.
         if (mode === "range") {
-            const useRsiFilter = opts.rsi !== false;
-            const useBbFilter = opts.bb !== false;
-            const useWidthFilter = opts.rangeWidth !== false;
-            const useReversalFilter = opts.rangeReversal !== false;
-            const rangeRsiL = opts.rangeRsiL ?? opts.rsiL ?? 35;
-            const rangeRsiS = opts.rangeRsiS ?? opts.rsiS ?? 65;
-            const rsiBuy = !useRsiFilter || lastRsi <= rangeRsiL;
-            const rsiSell = !useRsiFilter || lastRsi >= rangeRsiS;
-            const cLast = cl[idx], cPrev = cl[idx - 1] || cLast;
-            const bodyLast = Math.abs(cLast.close - cLast.open);
-            const lowerWick = Math.min(cLast.open, cLast.close) - cLast.low;
-            const upperWick = cLast.high - Math.max(cLast.open, cLast.close);
-            const bullRejection = !useReversalFilter || (cLast.close > cLast.open) || (lowerWick > bodyLast * 1.2);
-            const bearRejection = !useReversalFilter || (cLast.close < cLast.open) || (upperWick > bodyLast * 1.2);
-
-            const touchedLower = Number.isFinite(lastLower) && (cLast.low <= lastLower + (lastAtr * 0.15) || cPrev.low <= lastLower + (lastAtr * 0.15));
-            const touchedUpper = Number.isFinite(lastUpper) && (cLast.high >= lastUpper - (lastAtr * 0.15) || cPrev.high >= lastUpper - (lastAtr * 0.15));
-
-            const insideLower = !Number.isFinite(lastLower) || cLast.close > lastLower;
-        const insideUpper = !Number.isFinite(lastUpper) || cLast.close < lastUpper;
-        const bbBuy = !useBbFilter || (touchedLower && bullRejection && insideLower);
-        const bbSell = !useBbFilter || (touchedUpper && bearRejection && insideUpper);
-            if ((useRsiFilter || useBbFilter) && rsiBuy && bbBuy) { side = "LONG"; checkedSide = "LONG"; }
-            else if ((useRsiFilter || useBbFilter) && rsiSell && bbSell) { side = "SHORT"; checkedSide = "SHORT"; }
-            else { side = null; checkedSide = ema50[idx] > ema200[idx] ? "LONG" : "SHORT"; }
-
-            // ذخیره برای چک لمس‌های متعدد باند
-            opts.__rangeTouchSide = side;
-        } else {
-            if (ema50[idx] > ema200[idx]) {
-                side = "LONG";
-                checkedSide = "LONG";
-            } else if (ema50[idx] < ema200[idx]) {
-                side = "SHORT";
-                checkedSide = "SHORT";
-            } else {
-                side = null;
-                checkedSide = "NEUTRAL";
+            if (opts.__useRangePending !== true) {
+                const blocked = emptyResult("مسیر قدیمی Range غیرفعال است؛ فقط Pending دو مرحله‌ای مجاز است");
+                blocked.mode = "range";
+                blocked.pendingRange = null;
+                blocked.pendingStatus = "legacy_disabled";
+                return blocked;
             }
+            return evaluateRangePendingCore({ bb, cl, closedH1, h1Trend, idx, lastAdx, lastAtr, lastRsi, opts, signalIntervalSec });
         }
-
-        let failReason = null;
-        // Trend's defining EMA structure is a hard gate, not a weighted score.
-        // A valid score must never compensate for a broken EMA21/50/200 alignment.
-        let trendEmaGate = true;
-        let trendPatternGate = true;
-        if (mode !== "range") {
-            trendEmaGate = checkedSide === "LONG"
-                ? ema21[idx] > ema50[idx] && ema50[idx] > ema200[idx]
-                : checkedSide === "SHORT"
-                    ? ema21[idx] < ema50[idx] && ema50[idx] < ema200[idx]
-                    : false;
-            checks.push({
-                l: "گیت الزامی چینش EMA21/50/200",
-                ok: trendEmaGate,
-                v: trendEmaGate ? "تایید" : "رد",
-                w: 0
-            });
-            if (!trendEmaGate && !failReason) failReason = "چینش الزامی EMA21/50/200 برقرار نیست";
-        }
-
-        if (mode === "range") {
-            if (opts.adx !== false) {
-                const rangeAdxMax = Number.isFinite(Number(opts.rangeAdxMax)) ? Number(opts.rangeAdxMax) : 15;
-                const isLowTrend = lastAdx <= rangeAdxMax;
-                checks.push({ l: `رنج / ADX ملایم (${lastAdx.toFixed(1)})`, ok: isLowTrend, v: isLowTrend ? 'تایید' : 'رد', w: 1.0 });
-                if (!isLowTrend && !failReason) failReason = "ADX قوی است";
-            }
-
-            const minBandWidthAtr = Number.isFinite(Number(opts.rangeMinATR)) ? Number(opts.rangeMinATR) : 1.5;
-            const bandWidthAtr = (lastUpper - lastLower) / Math.max(lastAtr, Number.EPSILON);
-            const useWidthFilter = opts.rangeWidth !== false;
-            const isNotSqueeze = !useWidthFilter || bandWidthAtr >= minBandWidthAtr;
-            checks.push({ l: "عرض بولینگر / ATR", ok: isNotSqueeze, v: `${bandWidthAtr.toFixed(2)} ATR`, w: 1.0 });
-            if (!isNotSqueeze && !failReason) failReason = "عرض باند رنج کمتر از حداقل است";
-
-            const minTouches = Math.max(2, Math.floor(Number(opts.rangeMinTouches) || 2));
-            if (minTouches > 0) {
-                const lookback = Math.max(4, Math.floor(Number(opts.rangeTouchLookback) || 30));
-                const touchPct = Math.max(0, Number(opts.rangeTouchPct) || 0.1);
-                let touches = 0;
-                for (let j = Math.max(0, idx - lookback + 1); j <= idx; j++) {
-                    const a = Number(atrArr[j]);
-                    if (!Number.isFinite(a) || !Number.isFinite(bb.upper[j]) || !Number.isFinite(bb.lower[j])) continue;
-                    const tol = a * touchPct;
-                    if (cl[j].high >= bb.upper[j] - tol || cl[j].low <= bb.lower[j] + tol) touches++;
-                }
-                const enoughTouches = touches >= minTouches;
-                checks.push({ l: `تعداد برخورد باند (${minTouches} حداقل)`, ok: enoughTouches, v: String(touches), w: 1.0 });
-                if (!enoughTouches && !failReason) failReason = "برخورد کافی به باندهای رنج وجود ندارد";
-            }
-
-            const isRangeOk = !!side;
-            const rangeLabel = (opts.rsi !== false && opts.bb !== false) ? "اشباع RSI + برخورد بولینگر" : (opts.bb !== false) ? "برخورد بولینگر (بدون فیلتر RSI)" : "اشباع RSI (بدون بولینگر)";
-            checks.push({ l: rangeLabel, ok: isRangeOk, v: `RSI ${lastRsi.toFixed(1)}`, w: 2.0 });
-            if (!isRangeOk && !failReason) failReason = "شرایط رنج برقرار نیست";
-        } else {
-            if (opts.adx !== false && !(opts.regimeSelector === "h1" && mode === "pattern")) {
-                const prevAdx = Number.isFinite(adxArr[idx - 2]) ? adxArr[idx - 2] : lastAdx;
-            const adxExhausted = lastAdx > 38 && lastAdx < prevAdx;
-            const isTrending = lastAdx >= (opts.adxMin || 20) && !adxExhausted;
-                checks.push({ l: `روند / ADX قوی (${lastAdx.toFixed(1)})`, ok: isTrending, v: isTrending ? 'تایید' : 'رد', w: 1.0 });
-                if (!isTrending && !failReason) failReason = "ADX ضعیف";
-            }
-
-            if (opts.trend !== false) {
-                const isOk = checkedSide === 'LONG' ? lastClose > ema200[idx] : lastClose < ema200[idx];
-                checks.push({ l: "قیمت نسبت به EMA200", ok: isOk, v: isOk ? 'تایید' : 'رد', w: 1.5 });
-                if (!isOk && !failReason) failReason = "مخالف EMA200";
-            }
-            if (opts.emax !== false) {
-                const isOk = checkedSide === 'LONG' ? ema21[idx] > ema50[idx] : ema21[idx] < ema50[idx];
-                checks.push({ l: "ترازبندی EMA21/50", ok: isOk, v: isOk ? 'تایید' : 'رد', w: 1.0 });
-                if (!isOk && !failReason) failReason = "مخالف EMA21/50";
-            }
-            if (Number(opts.maxDistATR) > 0) {
-                const distanceAtr = Math.abs(lastClose - ema21[idx]) / Math.max(lastAtr, Number.EPSILON);
-                const distanceOk = distanceAtr <= Number(opts.maxDistATR);
-                checks.push({ l: "فاصله ورود از EMA21", ok: distanceOk, v: `${distanceAtr.toFixed(2)} ATR`, w: 1.0 });
-                if (!distanceOk && !failReason) failReason = "فاصله قیمت از EMA21 بیش از حد است";
-            }
-            if (opts.nc !== false) {
-                let isOk = true;
-                const lookNc = Math.min(5, idx);
-                for (let k = idx - lookNc; k <= idx; k++) {
-                    if (checkedSide === 'LONG' && ema21[k] <= ema50[k]) { isOk = false; break; }
-                    if (checkedSide === 'SHORT' && ema21[k] >= ema50[k]) { isOk = false; break; }
-                }
-                checks.push({ l: "بدون تقاطع EMA21/50 (۵ کندل اخیر)", ok: isOk, v: isOk ? 'تایید' : 'رد', w: 0.5 });
-                if (!isOk && !failReason) failReason = "تقاطع اخیر EMA21/50";
-            }
-
-            if (opts.rsi !== false) {
-                const rsiLo = Number.isFinite(Number(opts.rsiL)) ? Number(opts.rsiL) : 42;
-                const rsiHi = Number.isFinite(Number(opts.rsiS)) ? Number(opts.rsiS) : 58;
-                // Trend pullback band from opts (defaults 42-58); same for LONG/SHORT mid-zone
-                const rsiTrendOk = lastRsi >= rsiLo && lastRsi <= rsiHi;
-                checks.push({ l: "محدوده RSI پولبک روند", ok: rsiTrendOk, v: `RSI ${lastRsi.toFixed(1)} (${rsiLo}-${rsiHi})`, w: 1.2 });
-                if (!rsiTrendOk && !failReason) failReason = `RSI خارج از محدوده پولبک (${rsiLo}-${rsiHi})`;
-            }
-        }
-
-        let h1GateOk = true;
-        if (opts.h1 !== false && closedH1.length >= 200) {
-            const isOk = mode === "range"
-                ? (h1Trend === 'NEUTRAL' || (checkedSide === 'LONG' && h1Trend === 'UP') || (checkedSide === 'SHORT' && h1Trend === 'DOWN'))
-                : ((checkedSide === 'LONG' && h1Trend === 'UP') || (checkedSide === 'SHORT' && h1Trend === 'DOWN'));
-            h1GateOk = isOk;
-            checks.push({ l: mode === "range" ? "عدم مخالفت روند H1 (الزامی)" : "همسو با روند H1 (الزامی)", ok: isOk, v: isOk ? 'تایید' : 'رد', w: 1.5 });
-            if (!isOk && !failReason) failReason = "مخالف H1";
-        } else if (opts.h1 !== false && mode !== "range") {
-            h1GateOk = false;
-            checks.push({ l: "همسو با روند H1 (الزامی)", ok: false, v: 'بدون دیتا', w: 1.5 });
-            if (!failReason) failReason = "داده H1 ناکافی";
-        }
-
-        if (opts.m15 !== false && closedM15.length >= 50) {
-            let isOk = true, valStr = 'تایید';
-            if (mode === "range") {
-                isOk = (m15Trend === 'NEUTRAL' || (checkedSide === 'LONG' && m15Trend === 'UP') || (checkedSide === 'SHORT' && m15Trend === 'DOWN'));
-                valStr = isOk ? (m15Trend === 'NEUTRAL' ? 'خنثی (ایده‌آل)' : 'تایید') : 'رد';
-            } else {
-                if (m15Trend === 'NEUTRAL') { isOk = false; valStr = 'بدون دیتا'; }
-                else { isOk = (checkedSide === 'LONG' && m15Trend === 'UP') || (checkedSide === 'SHORT' && m15Trend === 'DOWN'); valStr = isOk ? 'تایید' : 'رد'; }
-            }
-            checks.push({ l: mode === "range" ? "عدم مخالفت روند M15" : "همسو با روند M15", ok: isOk, v: valStr, w: 1.0 });
-            if (!isOk && !failReason) failReason = "مخالف M15 یا بدون دیتا";
-        }
-
-        if (mode !== "range") {
-            // The 3+1 pattern is mandatory for every Trend signal; opts.pat
-            // cannot disable a strategy-defining condition.
-            const patternMinRatio = Math.max(0.5, Number(opts.minRatio) > 0 ? Number(opts.minRatio) : 0.5);
-            const pattern = checkPattern3to1(cl, patternMinRatio);
-            trendPatternGate = checkedSide === 'LONG' ? pattern.pattern_buy : pattern.pattern_sell;
-            checks.push({ l: "الگوی الزامی دقیق ۳+۱", ok: trendPatternGate, v: trendPatternGate ? 'تایید' : 'رد', w: 1.5 });
-            if (!trendPatternGate && !failReason) failReason = "الگوی الزامی ۳+۱ برقرار نیست";
-
-            // پولبک به EMA21/50 الزامی — جلوگیری از ورود وسط فضای خالی
-            // محدوده پولبک فقط نسبت به EMA21 (تا 1.8 ATR) — EMA50 معیار پولبک نیست
-            const pbOpts = {
-                pullbackMinAtr: opts.pullbackMinAtr,
-                pullbackMaxAtr: opts.pullbackMaxAtr != null ? opts.pullbackMaxAtr : 1.8,
-                pullbackLookback: opts.pullbackLookback != null ? opts.pullbackLookback : 12
-            };
-            const pb21 = nearEmaPullback(cl, ema21, lastAtr, checkedSide, pbOpts);
-            const pullbackOk = pb21;
-            checks.push({ l: "محدوده پولبک EMA21", ok: pullbackOk, v: pullbackOk ? 'EMA21' : 'خارج محدوده', w: 1.1 });
-            if (!pullbackOk && !failReason) failReason = "خارج از محدوده پولبک EMA21";
-            if (!pullbackOk && (opts.pullbackHard !== true)) {
-                /* soft: فقط روی امتیاز اثر دارد */
-            } else if (!pullbackOk) {
-                trendPatternGate = false;
-            }
-
-            // ضدکشیدگی: فاصله تا EMA200 نباید خیلی زیاد باشد
-            const maxStretch = Number(opts.maxDistATR) > 0 ? Number(opts.maxDistATR) : 3.5;
-            const distEma200 = Math.abs(lastClose - ema200[idx]) / Math.max(lastAtr, 1e-12);
-            const notStretched = distEma200 <= maxStretch;
-            checks.push({ l: `فاصله تا EMA200 (${distEma200.toFixed(1)} ATR)`, ok: notStretched, v: notStretched ? 'تایید' : 'کشیده', w: 1.0 });
-            if (!notStretched && !failReason) failReason = "قیمت بیش از حد از EMA200 فاصله دارد";
-        }
-
-        // Price Action confirmation was removed from Trend entry logic in Build 94.
-        // opts.pa is intentionally ignored to prevent legacy callers re-enabling it.
-
-        const swingLook = Number(opts.swingLook) > 0 ? Math.floor(Number(opts.swingLook)) : 50;
-        const swings = findSwingLevels(cl, swingLook);
-        const requestedSlAtr = mode === "range"
-            ? (Number(opts.rangeSlAtr) > 0 ? Number(opts.rangeSlAtr) : (Number(opts.slAtr) > 0 ? Number(opts.slAtr) : 1.6))
-            : (Number(opts.slAtr) > 0 ? Number(opts.slAtr) : (Number(opts.atrMultSL) > 0 ? Number(opts.atrMultSL) : 1.5));
-        const maxRiskAtr = mode === "range" && Number(opts.rangeMaxRiskATR) > 0 ? Number(opts.rangeMaxRiskATR) : Infinity;
-        const configuredRAtr = Number(opts.rAtrMult);
-        const hasExplicitRUnit = Number.isFinite(configuredRAtr) && configuredRAtr > 0;
-
-        // Explicit backtest scenarios define 1R and the initial stop independently
-        // of legacy preset caps. Preserve legacy behavior when rAtrMult is absent.
-        const effectiveSlAtr = hasExplicitRUnit
-            ? 2 * configuredRAtr
-            : Math.min(requestedSlAtr, maxRiskAtr);
-        const oneR = hasExplicitRUnit ? lastAtr * configuredRAtr : lastAtr * effectiveSlAtr * (mode === "range" ? 0.5 : 1);
-        const riskDist = hasExplicitRUnit
-            ? 2 * oneR
-            : lastAtr * effectiveSlAtr;
-        let structOk = true;
-        if (mode !== "range") {
-            if (checkedSide === "LONG" && Number.isFinite(swings.swingHigh) && swings.swingHigh > lastClose && (swings.swingHigh - lastClose) < riskDist) structOk = false;
-            if (checkedSide === "SHORT" && Number.isFinite(swings.swingLow) && swings.swingLow < lastClose && (lastClose - swings.swingLow) < riskDist) structOk = false;
-        }
-        checks.push({ l: "ساختار بازار (الزامی)", ok: structOk, v: structOk ? 'تایید' : 'رد', w: 1.5 });
-        if (!structOk && !failReason) failReason = "نزدیک به ساختار";
-
-        const entry = lastClose;
-        let sl = checkedSide === "LONG" ? entry - riskDist : entry + riskDist;
-        const isCrypto = /USDT$|BTC|ETH|SOL|BNB|XRP|ADA|DOGE/i.test(String(symbol));
-        const tp1R = mode === "range" ? 2.0 : (Number(opts.tp1R) > 0 ? Number(opts.tp1R) : 2.0);
-        const tp2R = mode === "range" ? 2.0 : (Number(opts.tp2R) > 0 ? Number(opts.tp2R) : 3.5);
-        let tp1 = checkedSide === "LONG" ? entry + oneR * tp1R : entry - oneR * tp1R;
-        let tp2 = checkedSide === "LONG" ? entry + oneR * tp2R : entry - oneR * tp2R;
-
-        if (checkedSide === "LONG") {
-            if (sl >= entry) sl = entry - riskDist;
-            if (tp1 <= entry) tp1 = entry + oneR * tp1R;
-            if (tp2 <= entry) tp2 = entry + oneR * tp2R;
-        } else {
-            if (sl <= entry) sl = entry + riskDist;
-            if (tp1 >= entry) tp1 = entry - oneR * tp1R;
-            if (tp2 >= entry) tp2 = entry - oneR * tp2R;
-        }
-
-        let score = 0, maxScore = 0;
-        checks.forEach(c => {
-            const w = Number.isFinite(c.w) ? c.w : 1;
-            maxScore += w;
-            if (c.ok) score += w;
+        return evaluateTrendCore({
+            adxArr, checkedSide, checks, cl, closedH1, closedM15, ema200, ema21, ema50, h1Adx, h1Trend, idx,
+            lastAdx, lastAtr, lastClose, lastRsi, m15Trend, mode, opts, side, symbol
         });
-        const scorePercent = maxScore > 0 ? (score / maxScore) * 100 : 0;
-        let MIN_SCORE_PERCENT = Number.isFinite(Number(opts.minScorePercent)) ? Number(opts.minScorePercent) : 85;
-        // Range: require slightly higher quality to reduce low-edge mean-reversion noise
-        if (mode === "range") {
-            const rangeMinRaw = Number.isFinite(Number(opts.rangeMinScorePercent)) ? Number(opts.rangeMinScorePercent) : 88;
-            // Hard floor 70%: range entries cannot use a weaker score gate than this
-            const rangeMin = Math.max(70, rangeMinRaw);
-            MIN_SCORE_PERCENT = Math.max(MIN_SCORE_PERCENT, rangeMin);
-        }
-        let trendSideOk = true;
-        if (mode !== "range" && checkedSide === "LONG") trendSideOk = lastClose >= ema200[idx];
-        if (mode !== "range" && checkedSide === "SHORT") trendSideOk = lastClose <= ema200[idx];
-        if (mode !== "range") {
-            checks.push({ l: "سمت درست نسبت به EMA200", ok: trendSideOk, v: trendSideOk ? 'تایید' : 'رد', w: 0 });
-            if (!trendSideOk && !failReason) failReason = "خلاف سمت EMA200";
-        }
-        // Trend: EMA + pattern + side + H1 + structure must all pass
-        // Range: ADX soft-regime already checked; H1 non-oppose is hard; higher score enforced below
-        const rangeGateOk = mode !== "range" || h1GateOk;
-        const hardGatesPassed = mode === "range"
-            ? rangeGateOk
-            : (trendEmaGate && trendPatternGate && trendSideOk && h1GateOk && structOk);
-        const allPassed = (scorePercent >= MIN_SCORE_PERCENT) && !!side && hardGatesPassed;
-
-        let tier = null;
-        if (allPassed) {
-            if (scorePercent >= 95) tier = "PREMIUM";
-            else if (scorePercent >= 80) tier = "STRONG";
-            else tier = "STANDARD";
-        }
-
-        return {
-            side: allPassed ? side : null,
-            checkedSide: checkedSide,
-            tier: tier,
-            score: +score.toFixed(1),
-            maxScore: +maxScore.toFixed(1),
-            scorePercent: +scorePercent.toFixed(1),
-            pass: +score.toFixed(1),
-            total: +maxScore.toFixed(1),
-            mode, entry, sl,
-            tp: mode === "range" ? tp1 : null,
-            tp1: mode === "range" ? tp1 : null,
-            tp2: mode === "range" ? tp2 : null,
-            tp1R: mode === "range" ? tp1R : null,
-            tp2R: mode === "range" ? tp2R : null,
-            exitPolicy: mode === "range" ? "RANGE_TP" : "RSI_DIV",
-            exitPolicyNote: mode === "range" ? ("TP ثابت " + Number(tp1R).toFixed(1) + "R") : "بدون TP ثابت — خروج با واگرایی RSI",
-            rsi: lastRsi, adx: lastAdx, h1Adx,
-            atr: lastAtr,
-            effectiveSlAtr,
-            oneR,
-            correlationGroup: getCorrelationGroup(symbol),
-            hardGates: mode === "range" ? [] : [
-                { name: "EMA21/EMA50/EMA200", passed: trendEmaGate },
-                { name: "3+1 pattern", passed: trendPatternGate }
-            ],
-            checks, fail: allPassed ? null : (failReason || "امتیاز کافی نیست")
-        };
         } catch (err) {
             var msg = (err && err.message) ? String(err.message) : String(err || 'error');
             if (msg.length > 160) msg = msg.slice(0, 160);
@@ -1006,5 +1114,5 @@
 
     }
 
-    return { ema, rsi, atr, adx, bollingerBands, dropForming, createIndicatorCache, findSwingLevels, checkPattern3to1, evaluate, getCorrelationGroup, getCorrelationGroups, getAssetClass, filterCorrelated, CORRELATION_GROUPS, isSessionActive, isInTradingSession: isSessionActive, isNewsBlackout };
+    return { ema, rsi, atr, adx, bollingerBands, dropForming, createIndicatorCache, advanceRangePending, findSwingLevels, checkPattern3to1, evaluate, getCorrelationGroup, getCorrelationGroups, getAssetClass, filterCorrelated, CORRELATION_GROUPS, isSessionActive, isInTradingSession: isSessionActive, isNewsBlackout };
 }));

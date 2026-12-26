@@ -1,6 +1,23 @@
 // trade-policy.js — deterministic exit policy with real Bid/Ask spread support.
 const TradePolicy = (() => {
 
+function calcSMA(vals, period = 20) {
+  const out = new Array(vals.length).fill(null);
+  if (!Array.isArray(vals) || !Number.isInteger(period) || period <= 0) return out;
+  let sum = 0;
+  for (let i = 0; i < vals.length; i++) {
+    const value = Number(vals[i]);
+    if (!Number.isFinite(value)) {
+      sum = 0;
+      continue;
+    }
+    sum += value;
+    if (i >= period) sum -= Number(vals[i - period]);
+    if (i >= period - 1) out[i] = sum / period;
+  }
+  return out;
+}
+
 function calcEMA(vals, period) {
   const out = new Array(vals.length).fill(null);
   if (!Array.isArray(vals) || !vals.length || period <= 0) return out;
@@ -154,8 +171,51 @@ function calcRSI(closes, period = 14) {
         entry = numericEntry;
         sl = numericSl;
 
+        const isRangeMode = mode === "range";
+        const rangeTarget = Number(opts.rangeTarget);
+        const hasRangeTarget = Number.isFinite(rangeTarget) && rangeTarget > 0;
+        const isLong = side === "LONG";
+        const rawLastProcessedBarTime = opts.lastProcessedBarTime;
+        let lastProcessedBarTime = rawLastProcessedBarTime == null
+            ? NaN
+            : Number(rawLastProcessedBarTime);
+        if (!Number.isFinite(lastProcessedBarTime) || lastProcessedBarTime <= 0) {
+            lastProcessedBarTime = NaN;
+        }
+        const hasProcessedCursor = Number.isFinite(lastProcessedBarTime);
+        let currentSl = sl;
+        // Persisted stop/peak state is trusted only when its matching candle
+        // cursor exists. Legacy open trades without a cursor are reconstructed
+        // from their retained candle history, avoiding stale-stop replay.
+        const rawPersistedSl = hasProcessedCursor ? opts.currentSl : null;
+        const persistedSl = rawPersistedSl == null ? NaN : Number(rawPersistedSl);
+        let trailingActive = !isRangeMode && hasProcessedCursor && opts.trailingActive === true;
+        const rawPeakPrice = hasProcessedCursor ? opts.peakPrice : null;
+        let peakPrice = rawPeakPrice == null ? entry : Number(rawPeakPrice);
+        if (!Number.isFinite(peakPrice) || (isLong ? peakPrice < entry : peakPrice > entry)) {
+            peakPrice = entry;
+        }
+        if (!isRangeMode && Number.isFinite(persistedSl)) {
+            const validPersistedSl = isLong
+                ? persistedSl >= sl && (trailingActive ? persistedSl <= peakPrice : persistedSl <= entry)
+                : persistedSl <= sl && (trailingActive ? persistedSl >= peakPrice : persistedSl >= entry);
+            if (validPersistedSl) currentSl = persistedSl;
+        }
+
+        let movedToBE = !isRangeMode && hasProcessedCursor && (
+            opts.movedToBE === true || (isLong ? currentSl >= entry : currentSl <= entry)
+        );
+        if (movedToBE) currentSl = isLong
+            ? Math.max(currentSl, entry)
+            : Math.min(currentSl, entry);
+
         if (!Array.isArray(bars) || bars.length === 0) {
-            return { status: "open", currentSl: sl };
+            return {
+                status: "open", currentSl, movedToBE, trailingActive, peakPrice,
+                peakFav: hasProcessedCursor && Number.isFinite(Number(opts.peakFav)) ? Math.max(0, Number(opts.peakFav)) : 0,
+                currentR: hasProcessedCursor && Number.isFinite(Number(opts.currentR)) ? Number(opts.currentR) : 0,
+                lastProcessedBarTime: hasProcessedCursor ? lastProcessedBarTime : null
+            };
         }
 
         const normalizedBars = [];
@@ -239,7 +299,6 @@ function calcRSI(closes, period = 14) {
 
         bars = normalizedBars;
 
-        const isLong = side === 'LONG';
     const trendExitEnabled = mode === 'trend' || mode === 'pattern';
         const risk = Math.abs(entry - sl);
         const configuredOneR = Number(opts.oneR);
@@ -248,15 +307,26 @@ function calcRSI(closes, period = 14) {
         const closes = bars.map(b => b.close);
         const rsiArr = calcRSI(closes, 14);
         const atrArr = calcAtrSeries(bars, period, opts.initialAtr, opts.previousClose);
-        let currentSl = sl;
-        const maxHold = Number(maxHoldSec) > 0 ? Number(maxHoldSec) : 6 * 3600;
+        const isRange = isRangeMode;
+        const isTrend = mode === "trend" || mode === "pattern";
+        // Shared TIME exit default for Trend and Range: 18 hours.
+        const defaultMaxHold = 18 * 3600;
+        const maxHold = Number(maxHoldSec) > 0 ? Number(maxHoldSec) : defaultMaxHold;
         const timeTarget =
             (Number.isFinite(Number(startTime)) ? Number(startTime) : 0) + maxHold;
-        const rangeTpMult = Number(opts.rangeTpMult) > 0 ? Number(opts.rangeTpMult) : 2.0;
-        const rangeTp = isLong ? entry + oneR * rangeTpMult : entry - oneR * rangeTpMult;
-        const beAtR = Number(opts.beAtR) > 0 ? Number(opts.beAtR) : 1.0;
-        let peakFav = 0;
-        let currentR = 0;
+        // Range exits against the latest fully closed M5 Bollinger Middle.
+        // The current bar uses the Middle calculated from the preceding
+        // fully closed candle, avoiding same-bar look-ahead.
+        // Approved Trend/Pattern management: close-confirmed BE at +1.2R,
+        // close-confirmed ATR trailing at +2R using the latest fully closed candle ATR.
+        const beAtR = 1.2;
+        const trailAfterR = 2.0;
+        const trailAtrMult = 2.2;
+
+        let peakFav = hasProcessedCursor && Number.isFinite(Number(opts.peakFav))
+            ? Math.max(0, Number(opts.peakFav)) : 0;
+        let currentR = hasProcessedCursor && Number.isFinite(Number(opts.currentR))
+            ? Number(opts.currentR) : 0;
     const rawExitMode = opts.exitMode ?? opts.exitMethod;
     let exitMode = rawExitMode == null || String(rawExitMode).trim() === ""
       ? "RSI_DIV"
@@ -290,12 +360,15 @@ function calcRSI(closes, period = 14) {
       opts.previousClose
     );
     let chandLine = null;
-    let movedToBE = false;
-    let entrySeen = false;
+    // Existing indicator arrays retain the full candle history, but execution
+    // is strictly incremental: never retest a candle already processed by a
+    // prior Live scan. Persisted state makes this survive process restarts.
+    let entrySeen = Number.isFinite(lastProcessedBarTime);
 
     for (let i = 0; i < bars.length; i++) {
       const bar = bars[i];
       if (!bar || bar.time < startTime) continue;
+      if (Number.isFinite(lastProcessedBarTime) && bar.time <= lastProcessedBarTime) continue;
       if (![bar.high, bar.low, bar.close, bar.time].every(Number.isFinite)) continue;
 
       const bidOpen = Number.isFinite(bar.bidOpen) ? bar.bidOpen : bar.open;
@@ -308,24 +381,25 @@ function calcRSI(closes, period = 14) {
       const askLow = Number.isFinite(bar.askLow) ? bar.askLow : bar.low;
       const askClose = Number.isFinite(bar.askClose) ? bar.askClose : bar.close;
 
-      // At the TIME boundary, SL has priority if the first executable
-      // open is already beyond the stop. Otherwise TIME exits at that open.
-      // OHLC bars cannot reconstruct an exact intrabar execution price.
+      // At the TIME boundary, any SL touch in this candle has priority.
+      // A gap through the stop fills at the worse executable open.
       if (bar.time >= timeTarget) {
         const exitPrice = isLong ? bidOpen : askOpen;
-        const crossedStopAtOpen = isLong
-          ? exitPrice <= currentSl
-          : exitPrice >= currentSl;
-
-        if (crossedStopAtOpen) {
+        const stopTouched = isLong
+          ? bidLow <= currentSl
+          : askHigh >= currentSl;
+        if (stopTouched) {
+          const stopExit = isLong
+            ? (exitPrice < currentSl ? exitPrice : currentSl)
+            : (exitPrice > currentSl ? exitPrice : currentSl);
           const rVal = isLong
-            ? (exitPrice - entry) / oneR
-            : (entry - exitPrice) / oneR;
-
+            ? (stopExit - entry) / oneR
+            : (entry - stopExit) / oneR;
           return {
             status: 'closed',
+            finalSl: currentSl,
             why: movedToBE ? 'BE' : 'SL',
-            exit: exitPrice,
+            exit: stopExit,
             closeTime: bar.time,
             R: rVal,
             peakFav,
@@ -335,9 +409,9 @@ function calcRSI(closes, period = 14) {
         const rVal = isLong
           ? (exitPrice - entry) / oneR
           : (entry - exitPrice) / oneR;
-
         return {
           status: 'closed',
+          finalSl: currentSl,
           why: 'TIME',
           exit: exitPrice,
           closeTime: bar.time,
@@ -359,7 +433,8 @@ function calcRSI(closes, period = 14) {
           const ev = emaArr[prevIdx];
           if (Number.isFinite(ev) && ((isLong && prevCloseRef < ev) || (!isLong && prevCloseRef > ev))) {
             const rVal = isLong ? (nextRealOpen - entry) / oneR : (entry - nextRealOpen) / oneR;
-            return { status: "closed", why: exitMode, exit: nextRealOpen, closeTime: bar.time, R: rVal, peakFav };
+            return { status: "closed",
+            finalSl: currentSl, why: exitMode, exit: nextRealOpen, closeTime: bar.time, R: rVal, peakFav };
           }
         } else if (exitMode === "CHANDELIER" && i >= 22) {
           let hi22 = -Infinity, lo22 = Infinity;
@@ -377,14 +452,14 @@ function calcRSI(closes, period = 14) {
               : (isLong ? Math.max(chandLine, rawLine) : Math.min(chandLine, rawLine));
             if ((isLong && prevCloseRef < chandLine) || (!isLong && prevCloseRef > chandLine)) {
               const rVal = isLong ? (nextRealOpen - entry) / oneR : (entry - nextRealOpen) / oneR;
-              return { status: "closed", why: exitMode, exit: nextRealOpen, closeTime: bar.time, R: rVal, peakFav };
+              return { status: "closed", finalSl: currentSl, why: exitMode, exit: nextRealOpen, closeTime: bar.time, R: rVal, peakFav };
             }
           }
         } else if (exitMode === "RSI_DIV" && i >= 2) {
           if (checkDivergence(bars, rsiArr, isLong, opts.divLookback || 15, startTime, i)) {
             const divExit = isLong ? bidOpen : askOpen;
             const divR = isLong ? (divExit - entry) / oneR : (entry - divExit) / oneR;
-            return { status: "closed", why: "RSI_DIV", exit: divExit, closeTime: bar.time, R: divR, peakFav };
+            return { status: "closed", finalSl: currentSl, why: "RSI_DIV", exit: divExit, closeTime: bar.time, R: divR, peakFav };
           }
         }
       }
@@ -396,6 +471,7 @@ function calcRSI(closes, period = 14) {
         const exit = Number.isFinite(bidOpen) && bidOpen < currentSl ? bidOpen : currentSl;
         return {
           status: 'closed',
+            finalSl: currentSl,
           why: movedToBE ? 'BE' : 'SL',
           exit,
           closeTime: bar.time,
@@ -408,6 +484,7 @@ function calcRSI(closes, period = 14) {
         const exit = Number.isFinite(askOpen) && askOpen > currentSl ? askOpen : currentSl;
         return {
           status: 'closed',
+            finalSl: currentSl,
           why: movedToBE ? 'BE' : 'SL',
           exit,
           closeTime: bar.time,
@@ -423,70 +500,65 @@ function calcRSI(closes, period = 14) {
         : (entry - favLow) / oneR;
 
       if (curFavR > peakFav) peakFav = curFavR;
+      if (isLong) peakPrice = Math.max(peakPrice, favHigh);
+      else peakPrice = Math.min(peakPrice, favLow);
 
       const closeRef = isLong ? bidClose : askClose;
       currentR = isLong
         ? (closeRef - entry) / oneR
         : (entry - closeRef) / oneR;
 
-      // Intrabar BE: activate immediately when executable price reaches >= beAtR.
-      if (!movedToBE && curFavR >= beAtR) {
-        currentSl = entry;
+      // Stops are checked before this close-based update above. Any new or
+      // improved stop therefore becomes eligible only on the next candle.
+      if (isTrend && !movedToBE && currentR >= beAtR) {
+        currentSl = isLong ? Math.max(currentSl, entry) : Math.min(currentSl, entry);
         movedToBE = true;
-
-        // If the same OHLC candle also retests entry, apply the approved
-        // conservative ambiguity rule: initial SL first, otherwise BE exit.
-        // A same-bar BE retest is only established when the candle
-        // opens on the safe side of entry and then crosses back to entry.
-        // An adverse gap at the open happened before this bar's BE trigger.
-        const beStopTouched = isLong
-          ? (bidOpen > entry && bidLow <= entry)
-          : (askOpen < entry && askHigh >= entry);
-
-        if (beStopTouched) {
-          const beSlippagePrice = Number.isFinite(Number(opts.beSlippagePrice))
-            ? Math.max(0, Number(opts.beSlippagePrice))
-            : 0;
-          const beExit = isLong ? entry - beSlippagePrice : entry + beSlippagePrice;
-          const beR = isLong ? (beExit - entry) / oneR : (entry - beExit) / oneR;
-          return {
-            status: 'closed',
-            why: 'BE',
-            exit: beExit,
-            closeTime: bar.time,
-            R: beR,
-            peakFav,
-            beExitSlippageApplied: beSlippagePrice > 0,
-          };
-        }
       }
 
-      if (mode === 'range') {
-        if (isLong && bidHigh >= rangeTp) {
+      if (isTrend && !trailingActive && currentR >= trailAfterR &&
+          Number.isFinite(atrArr[i]) && atrArr[i] > 0) {
+        trailingActive = true;
+      }
+      if (isTrend && trailingActive &&
+          Number.isFinite(atrArr[i]) && atrArr[i] > 0) {
+        const trailCandidate = isLong
+          ? peakPrice - trailAtrMult * atrArr[i]
+          : peakPrice + trailAtrMult * atrArr[i];
+        currentSl = isLong
+          ? Math.max(currentSl, trailCandidate)
+          : Math.min(currentSl, trailCandidate);
+      }
+
+
+      if (isRange && i > 0 && hasRangeTarget) {
+        const middle = rangeTarget;
+        const touched = isLong ? bidHigh >= middle : askLow <= middle;
+        if (touched) {
+          const openAlreadyBeyond = isLong ? bidOpen >= middle : askOpen <= middle;
+          const exit = openAlreadyBeyond
+            ? (isLong ? bidOpen : askOpen)
+            : middle;
           return {
             status: 'closed',
-            why: 'TP',
-            exit: rangeTp,
+            finalSl: currentSl,
+            why: 'RANGE_BB_MID',
+            exit,
             closeTime: bar.time,
-            R: (rangeTp - entry) / oneR,
-            peakFav,
-          };
-        }
-        if (!isLong && askLow <= rangeTp) {
-          return {
-            status: 'closed',
-            why: 'TP',
-            exit: rangeTp,
-            closeTime: bar.time,
-            R: (entry - rangeTp) / oneR,
+            R: isLong ? (exit - entry) / oneR : (entry - exit) / oneR,
             peakFav,
           };
         }
       }
 
+      // Commit the candle cursor only after its management logic has completed.
+      lastProcessedBarTime = bar.time;
     }
 
-    return { status: 'open', currentSl, peakFav, currentR };
+    return {
+      status: 'open', currentSl, movedToBE, trailingActive, peakPrice,
+      peakFav, currentR,
+      lastProcessedBarTime: Number.isFinite(lastProcessedBarTime) ? lastProcessedBarTime : null
+    };
   }
 
     return { resolveTrade, calcRSI, calcAtrSeries, checkDivergence };

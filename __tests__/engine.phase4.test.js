@@ -52,43 +52,49 @@ describe('Build 95 configuration wiring', () => {
     expect(result.fail).toBe('کمبود کندل تایم‌فریم سیگنال');
   });
 
-  test('Range keeps fixed 2R TP while honoring configured SL ATR', () => {
+  test('legacy Range evaluation is blocked', () => {
     const candles = makeCandles(260);
     const result = Engine.evaluate('TEST', candles, [], [], {
       mode: 'range', signalIntervalSec: 300, sessionFilter: false,
-      h1: false, m15: false, adx: false, rsi: false,
-      rangeMinATR: 0, rangeSlAtr: 2.5, rangeMaxRiskATR: 3,
-      rangeTpMult: 1.0, minScorePercent: 0
+      h1: false, m15: false, adx: false, rsi: false
     }, candles[candles.length - 1].time + 300);
-    expect(result.effectiveSlAtr).toBe(2.5);
-
-    const atrValues = Engine.atr(candles, 14);
-    const lastAtr = atrValues[atrValues.length - 1];
-
-    // Legacy Range fallback: SL distance is 2R.
-    expect(result.oneR).toBeCloseTo(lastAtr * 1.25, 10);
-    expect(Math.abs(result.entry - result.sl))
-      .toBeCloseTo(lastAtr * 2.5, 10);
-
-    expect(result.tp1R).toBe(2.0);
-    expect(result.tp2R).toBe(2.0);
+    expect(result.pendingStatus).toBe('legacy_disabled');
+    expect(result.side).toBeNull();
   });
 });
 
-describe('Correlation groups with overlapping memberships', () => {
-  test('EURUSD and EURJPY share at least one correlation group', () => {
-    const a = Engine.getCorrelationGroups('EURUSD');
-    const b = Engine.getCorrelationGroups('EURJPY');
-    expect(a.some(group => b.includes(group))).toBe(true);
+describe('Explicit correlation pairs', () => {
+  const sharesGroup = (a, b) =>
+    Engine.getCorrelationGroups(a).some(g => Engine.getCorrelationGroups(b).includes(g));
+
+  test.each([
+    ['EURUSD', 'GBPUSD'],
+    ['AUDUSD', 'NZDUSD'],
+    ['EURJPY', 'GBPJPY']
+  ])('%s and %s share a correlation group', (a, b) => {
+    expect(sharesGroup(a, b)).toBe(true);
   });
-});
 
+  test.each([
+    ['EURUSD', 'EURJPY'],
+    ['EURUSD', 'AUDUSD'],
+    ['GBPUSD', 'GBPJPY'],
+    ['BTCUSDT', 'ETHUSDT'],
+    ['NAS100', 'SPX500'],
+    ['AAPL', 'MSFT']
+  ])('%s and %s do not share a correlation group', (a, b) => {
+    expect(sharesGroup(a, b)).toBe(false);
+  });
 
-test('US indices share a correlation group', () => {
-  const Engine = require('../engine.js');
-  const nas = Engine.getCorrelationGroups('NAS100');
-  const spx = Engine.getCorrelationGroups('SPX500');
-  expect(nas.some(g => spx.includes(g))).toBe(true);
+  test('unpaired symbols pass the correlation filter together', () => {
+    const rows = [
+      { id: 'BTCUSDT', scorePercent: 90 },
+      { id: 'ETHUSDT', scorePercent: 80 },
+      { id: 'NAS100', scorePercent: 70 },
+      { id: 'SPX500', scorePercent: 60 }
+    ];
+    expect(Engine.filterCorrelated(rows)).toHaveLength(4);
+  });
 });
 
 describe('Explicit A/B/C risk scenarios', () => {
@@ -98,7 +104,7 @@ describe('Explicit A/B/C risk scenarios', () => {
     { name: 'C', rAtrMult: 1.0, slAtr: 2.0 }
   ];
 
-  test.each(['pattern', 'range'])('%s uses exact 2R stops for all scenarios', (mode) => {
+  test.each(['pattern'])('%s uses exact 2R stops for all scenarios', (mode) => {
     const candles = makeCandles(260);
     const atrValues = Engine.atr(candles, 14);
     const lastAtr = atrValues[atrValues.length - 1];

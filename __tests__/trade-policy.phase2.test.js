@@ -13,11 +13,9 @@ describe("shared live/backtest exit policy (New Logic)", () => {
     expect(r.status).toBe("open");
   });
 
-  test("Range closes full position at 2R", () => {
+  test("Range remains open when fewer than 20 closed candles are available", () => {
     const bars = [{ time: 1000, high: 102.1, low: 100.2, close: 101.4 }];
     const r = TradePolicy.resolveTrade({ ...base, mode: "range", bars, now: 1000 });
-    expect(r.status).toBe("closed");
-    expect(r.why).toBe("TP");
-    expect(r.R).toBeCloseTo(2.0, 6);
+    expect(r.status).toBe("open");
   });
 });

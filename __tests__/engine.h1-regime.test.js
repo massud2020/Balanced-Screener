@@ -59,11 +59,14 @@ describe('H1 dynamic regime selector', () => {
       now
     );
 
-    expect(range.h1Adx).toBeCloseTo(trend.h1Adx, 8);
+    // H1 ADX selects Range, then the legacy Range path fails closed.
+    // The current Range implementation intentionally uses two-stage Pending.
     expect(range.mode).toBe('range');
+    expect(range.pendingStatus).toBe('legacy_disabled');
+    expect(range.fail).toMatch(/مسیر قدیمی Range غیرفعال است/);
   });
 
-  test('dynamic Trend bypasses M5 ADX gate while static Trend retains it', () => {
+  test('Trend entry has no M5 ADX gate in dynamic or static mode', () => {
     const dynamic = Engine.evaluate(
       'TEST', m5, [], h1,
       { ...common, h1AdxThreshold: 0 },
@@ -84,10 +87,10 @@ describe('H1 dynamic regime selector', () => {
     const adxLabel = item => item.l.includes('روند / ADX قوی');
 
     expect(dynamic.checks.some(adxLabel)).toBe(false);
-    expect(staticResult.checks.some(adxLabel)).toBe(true);
+    expect(staticResult.checks.some(adxLabel)).toBe(false);
   });
 
-  test('dynamic Range retains the M5 low-ADX gate', () => {
+  test('dynamic Range is routed to the two-stage Pending path', () => {
     const trendProbe = Engine.evaluate(
       'TEST', m5, [], h1,
       { ...common, h1AdxThreshold: 0 },
@@ -100,12 +103,8 @@ describe('H1 dynamic regime selector', () => {
       now
     );
 
-    const rangeAdxCheck = range.checks.find(
-      item => item.l.includes('رنج / ADX ملایم')
-    );
-
     expect(range.mode).toBe('range');
-    expect(rangeAdxCheck).toBeDefined();
-    expect(rangeAdxCheck.ok).toBe(false);
+    expect(range.pendingStatus).toBe('legacy_disabled');
+    expect(range.fail).toMatch(/مسیر قدیمی Range غیرفعال است/);
   });
 });

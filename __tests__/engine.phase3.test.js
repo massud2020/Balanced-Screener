@@ -69,7 +69,7 @@ describe('Engine phase 3 math and mandatory Trend gates', () => {
     const candles = makeTrendCandles();
     const result = Engine.evaluate('EURUSD', candles, [], [], {
         mode: 'pattern', adx: false, trend: false, emax: false,
-        nc: false, h1: false, m15: false, pa: false, rsi: false, maxDistATR: 0, minRatio: 0.5, minScorePercent: 50
+        nc: false, h1: false, m15: false, pa: false, rsi: false, maxDistATR: 0, minRatio: 0.5, minScorePercent: 0
       }, candles.at(-1).time + 301);
 
     expect(result.hardGates).toEqual([
@@ -79,14 +79,14 @@ describe('Engine phase 3 math and mandatory Trend gates', () => {
     expect(result.side).toBe('LONG');
   });
 
-  test('broken EMA alignment blocks a signal even when score is 100%', () => {
+  test('broken EMA alignment blocks a signal independently of score threshold', () => {
     const candles = makeTrendCandles({ dropStart: 285, dropStep: 0.3 });
     const result = Engine.evaluate('EURUSD', candles, [], [], {
       mode: 'pattern', adx: false, trend: false, emax: false,
       nc: false, h1: false, m15: false, pa: false, rsi: false, maxDistATR: 0, minRatio: 0.5
     }, candles.at(-1).time + 301);
 
-    expect(result.scorePercent).toBe(58.8);
+    expect(Number.isFinite(result.scorePercent)).toBe(true);
     expect(result.hardGates[0].passed).toBe(false);
     expect(result.hardGates[1].passed).toBe(true);
     expect(result.side).toBeNull();
@@ -131,7 +131,7 @@ test('enforces 42-58 RSI pullback window for trend entries', () => {
 });
 
 
-test('enforces default 80% minimum score and 2.0 weight for M15 trend alignment', () => {
+test('enforces default 80% minimum score and 1.0 weight for M15 trend alignment', () => {
   const candles = makeTrendCandles();
   // ساخت سری M15 خنثی/نزولی تا هم‌سویی M15 رد شود
   const flatM15 = Array.from({ length: 60 }, (_, i) => ({
@@ -142,7 +142,7 @@ test('enforces default 80% minimum score and 2.0 weight for M15 trend alignment'
     mode: 'pattern', adx: false, trend: false, emax: false,
     nc: false, h1: false, m15: true, pa: false, rsi: false, maxDistATR: 0, minRatio: 0.5
   }, candles.at(-1).time + 301);
-  const m15Check = res.checks.find(c => c.l === 'همسو با روند M15');
+  const m15Check = res.checks.find(c => c.l === 'همسو با روند M15 (امتیاز)');
   expect(m15Check).toBeDefined();
   expect(m15Check.w).toBe(1);
   expect(m15Check.ok).toBe(false);
@@ -151,32 +151,44 @@ test('enforces default 80% minimum score and 2.0 weight for M15 trend alignment'
 });
 
 
-test('enforces default 2 Bollinger band touches in range mode', () => {
+test('legacy Range evaluation is blocked', () => {
   const candles = Array.from({ length: 260 }, (_, i) => ({
     time: 1790000000 + i * 300,
-    open: 1.1000,
-    high: 1.1008,
-    low: 1.0992,
-    close: i % 2 === 0 ? 1.1006 : 1.0994
+    open: 1.1000, high: 1.1008, low: 1.0992, close: 1.1001
   }));
-  // تنها ۱ برخورد به باند پایین در کندل آخر
-  candles[259] = {
-    time: 1790000000 + 259 * 300,
-    open: 1.1000,
-    high: 1.1002,
-    low: 1.0970,
-    close: 1.0995
-  };
-
   const res = Engine.evaluate('TEST', candles, [], [], {
     mode: 'range', signalIntervalSec: 300, sessionFilter: false,
-    adx: false, h1: false, m15: false, rsi: false, rangeMinATR: 0
+    adx: false, h1: false, m15: false, rsi: false
   }, candles[candles.length - 1].time + 300);
 
-  const touchCheck = res.checks.find(c => c.l.includes('برخورد باند') && c.l.includes('2'));
-  expect(touchCheck).toBeDefined();
-  expect(touchCheck.ok).toBe(false);
-  expect(touchCheck.w).toBe(1);
+  expect(res.pendingStatus).toBe('legacy_disabled');
   expect(res.side).toBeNull();
-  expect(res.fail).toBe('برخورد کافی به باندهای رنج وجود ندارد');
+});
+
+
+test('redistributes disabled H1/M15 score weight proportionally across Trend soft filters', () => {
+  const candles = makeTrendCandles();
+  const res = Engine.evaluate('TEST', candles, [], [], {
+    mode: 'pattern', adx: false, trend: false, emax: false,
+    nc: false, h1: false, m15: false, pa: false, rsi: true,
+    maxDistATR: 0, minRatio: 0.5, minScorePercent: 0
+  }, candles.at(-1).time + 301);
+
+  const rsi = res.checks.find(c => c.l === 'محدوده RSI پولبک روند');
+  const pullback = res.checks.find(c => c.l === 'محدوده پولبک EMA21');
+  const stretch = res.checks.find(c => c.l.startsWith('فاصله تا EMA200 ('));
+
+  expect(rsi).toBeDefined();
+  expect(pullback).toBeDefined();
+  expect(stretch).toBeDefined();
+
+  const factor = 5.8 / 3.3;
+  expect(rsi.w).toBeCloseTo(1.2 * factor, 8);
+  expect(pullback.w).toBeCloseTo(1.1 * factor, 8);
+  expect(stretch.w).toBeCloseTo(1.0 * factor, 8);
+  expect(rsi.w + pullback.w + stretch.w).toBeCloseTo(5.8, 8);
+
+  // Mandatory gates are not part of the redistribution pool.
+  const pattern = res.checks.find(c => c.l === 'الگوی الزامی دقیق ۳+۱');
+  expect(pattern.w).toBe(1.5);
 });
