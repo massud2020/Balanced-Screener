@@ -1,0 +1,34 @@
+{
+  "webFiles": [
+    "index.html",
+    "alerts.html",
+    "backtest.html",
+    "manifest.json",
+    "presets.js",
+    "engine.js",
+    "trade-policy.js",
+    "remote-update.js",
+    "strategy-config.json",
+    "version.json",
+    "alerts.js",
+    "btengine.js",
+    "scan.js",
+    "btworker.js",
+    "chart.js",
+    "symbols.js",
+    "ghsync.js",
+    "icon-192.png",
+    "icon-512.png",
+    "alerts.json",
+    "sw.js"
+  ],
+  "webDirectories": [
+    "audio"
+  ],
+  "androidFiles": [
+    "engine.js",
+    "scan.js",
+    "presets.js"
+  ],
+  "androidDestination": "android/app/src/main/assets/public"
+}
