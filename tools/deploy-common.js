@@ -122,8 +122,9 @@ function deploy(mode) {
         throw new Error("Source changed during deployment: " + item.rel);
 
       const tmp = item.dst + ".bs-deploy-tmp";
+      if (fs.existsSync(tmp))
+        throw new Error("Temporary destination already exists: " + item.rel);
       temps.push(tmp);
-      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
 
       fs.copyFileSync(item.src, tmp);
       fs.renameSync(tmp, item.dst);

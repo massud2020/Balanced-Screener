@@ -170,4 +170,23 @@ describe("safe deployment", () => {
       expect(fs.readdirSync(dst).some(n=>n.endsWith(".bs-deploy-tmp"))).toBe(false);
     } finally { cleanup(f); }
   });
+
+  test("pre-existing temporary destination is preserved and deployment stops", () => {
+    const f=fixture();
+    try {
+      const dst=path.join(f.project,manifest.androidDestination);
+      fs.mkdirSync(dst,{recursive:true});
+      fs.writeFileSync(path.join(dst,"engine.js"),"old-engine");
+      const tmp=path.join(dst,"engine.js.bs-deploy-tmp");
+      fs.writeFileSync(tmp,"keep-existing-temp");
+
+      const r=run(f,"android");
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/Temporary destination already exists/);
+      expect(fs.readFileSync(path.join(dst,"engine.js"),"utf8")).toBe("old-engine");
+      expect(fs.readFileSync(tmp,"utf8")).toBe("keep-existing-temp");
+    } finally { cleanup(f); }
+  });
+
+
 });
