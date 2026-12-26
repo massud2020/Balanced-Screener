@@ -6,14 +6,15 @@
   "scripts": {
     "test": "jest --verbose --runInBand",
     "test:watch": "jest --watch",
-    "build:www": "node build-www.js",
+    "build:www": "node tools/build-www-safe.js",
     "cap:add": "npx cap add android",
     "cap:sync": "npx cap sync android",
-    "android": "npm run build:www && npm run cap:sync",
+    "android": "node -e 'console.log(\"Run npm run build:www and npm run sync:android:safe separately\")'",
     "data:check": "node data-quality.js",
     "optimize:range": "node range-optimization.js",
     "backtest:portfolio": "node portfolio_backtest.js",
-    "validate:trend": "node trend-validation.js"
+    "validate:trend": "node trend-validation.js",
+    "sync:android:safe": "node tools/sync-android-safe.js"
   },
   "devDependencies": {
     "@capacitor/assets": "^4.0.0",
