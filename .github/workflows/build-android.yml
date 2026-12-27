@@ -1,94 +1,163 @@
+
 name: Build Android APK
 
 on:
   workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: "Exact approved 40-character commit SHA"
+        required: true
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      # 1. دریافت کدها
-      - name: Checkout Code
-        uses: actions/checkout@v5
+      - name: Validate requested SHA format
+        id: validate
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.commit_sha }}
+        run: |
+          if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "A full 40-character commit SHA is required."
+            exit 1
+          fi
+          echo "sha=${EXPECTED_SHA,,}" >> "$GITHUB_OUTPUT"
 
-      # 2. تنظیم Node.js
+      - name: Checkout exact approved commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.validate.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Verify checked-out commit and Android project
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ steps.validate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "Commit SHA mismatch."
+            exit 1
+          fi
+
+          required_files=(
+            android/gradlew
+            android/gradle/wrapper/gradle-wrapper.properties
+            android/build.gradle
+            android/settings.gradle
+            android/gradle.properties
+            android/app/build.gradle
+            android/app/src/main/AndroidManifest.xml
+          )
+
+          for file in "${required_files[@]}"; do
+            git ls-tree -r --name-only HEAD -- "$file" | grep -Fxq "$file" || {
+              echo "Required Android file is not tracked by this commit: $file"
+              exit 1
+            }
+            test -f "$file" || {
+              echo "Required Android file is missing: $file"
+              exit 1
+            }
+          done
+
+          grep -q 'gradle-8.14.3-bin.zip' android/gradle/wrapper/gradle-wrapper.properties
+          python - <<'PYAGP'
+          import pathlib
+          import re
+          import sys
+
+          root = pathlib.Path("android")
+          files = []
+          for pattern in ("*.gradle", "*.gradle.kts", "*.toml"):
+              files.extend(root.rglob(pattern))
+
+          patterns = [
+              r"""com\.android\.tools\.build:gradle\s*:\s*8\.13\.0""",
+              r"""id\s*\(?\s*["']com\.android\.(?:application|library)["']\s*\)?[\s\S]{0,500}?version\s*(?:=\s*)?["']8\.13\.0["']""",
+              r"""\b(?:agp|androidGradlePlugin)\s*=\s*["']8\.13\.0["']""",
+          ]
+
+          found = False
+          for file in files:
+              try:
+                  content = file.read_text(errors="replace")
+              except OSError:
+                  continue
+              if any(re.search(pattern, content) for pattern in patterns):
+                  print(f"AGP_VERSION_CONFIRMED_IN={file}")
+                  found = True
+                  break
+
+          if not found:
+              sys.exit("Android Gradle Plugin 8.13.0 was not verified.")
+          print("AGP_VERSION_VERIFIED=8.13.0")
+          PYAGP
+
+          echo "APPROVED_COMMIT_SHA=$ACTUAL_SHA"
+
       - name: Setup Node.js
         uses: actions/setup-node@v5
         with:
           node-version: '24'
 
-      # 3. تنظیم دقیق Java روی نسخه 21 (مورد نیاز کاپاسیتور 8 و پلاگین‌ها)
       - name: Setup Java
         uses: actions/setup-java@v5
         with:
           distribution: 'zulu'
           java-version: '21'
 
-      # 4. نصب پیش‌نیازهای سیستم
-      - name: Install System Dependencies
+      - name: Install system dependencies
         run: |
-          echo 'Acquire::Retries "1";' | sudo tee /etc/apt/apt.conf.d/99-ci-timeout
-          echo 'Acquire::http::Timeout "15";' | sudo tee -a /etc/apt/apt.conf.d/99-ci-timeout
-          echo 'Acquire::https::Timeout "15";' | sudo tee -a /etc/apt/apt.conf.d/99-ci-timeout
-
-          sudo sed -i -E 's@//azure\.archive\.ubuntu\.com@//archive.ubuntu.com@g' /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
-
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libpulse0 libarchive-tools
 
-      # 5. نصب دقیق پکیج‌های تعریف‌شده در package.json پروژه
-      - name: Install dependencies
-        run: |
-          npm install --legacy-peer-deps
+      - name: Install project dependencies
+        run: npm install --legacy-peer-deps
 
-      # 6. آماده‌سازی پوشه www
-      - name: Build www folder
+      - name: Run Trade Key tests
         run: |
-          npm run build:www
+          npx jest --runInBand \
+            __tests__/trade-key-helper.test.js \
+            __tests__/scanner-trade-key-wiring.test.js
 
-      # 7. استمپ Service Worker
-      - name: Stamp service worker
-        run: |
-          if [ -f www/sw.js ]; then
-            echo "// Build time: $(date +%s)" >> www/sw.js
-          fi
+      - name: Build web assets safely
+        run: npm run build:www
 
-      # 8. حذف پوشه اندروید قبلی
-      - name: Remove Old Android Folder
-        run: |
-          rm -rf android
+      - name: Sync Android assets safely
+        run: npm run sync:android:safe
 
-      # 9. اضافه کردن پلتفرم اندروید و تنظیم گرادل به نسخه 8.7
-      - name: Add Capacitor Android platform and set Gradle 8.7
-        run: |
-          if [ ! -f capacitor.config.json ] && [ ! -f capacitor.config.ts ]; then
-            echo '{"appId":"com.balanced.screener","appName":"Balanced Screener","webDir":"www"}' > capacitor.config.json
-          fi
-          npx cap add android
-          npx cap sync android
-          
-          if [ -f android/gradle/wrapper/gradle-wrapper.properties ]; then
-            sed -i 's/gradle-.*-bin.zip/gradle-8.11.1-bin.zip/g' android/gradle/wrapper/gradle-wrapper.properties
-          fi
-
-      # 10. ساخت آیکون‌ها و اسپلش
-      - name: Generate Android Icons and Splash
-        run: |
-          if [ -d "resources" ]; then
-            npm install @capacitor/assets --legacy-peer-deps
-            npx capacitor-assets generate --android
-          fi
-
-      # 11. بیلد نهایی APK
       - name: Build APK
+        working-directory: android
         run: |
-          cd android
           chmod +x gradlew
           ./gradlew assembleDebug -Dorg.gradle.java.home="$JAVA_HOME"
 
-      # 12. آپلود خروجی
-      - name: Upload Artifact
+      - name: Verify APK and record checksum
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ steps.validate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          mkdir -p build-report
+          sha256sum "$APK" > build-report/apk.sha256
+          printf 'COMMIT_SHA=%s\n' "$EXPECTED_SHA" > build-report/build-info.txt
+          printf 'APK_SHA256=%s\n' "$(cut -d' ' -f1 build-report/apk.sha256)" >> build-report/build-info.txt
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v7
         with:
-          name: Balanced-Screener-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: Balanced-Screener-APK-${{ steps.validate.outputs.sha }}
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            build-report/apk.sha256
+            build-report/build-info.txt
+          if-no-files-found: error
