@@ -1,11 +1,4 @@
 {
-  "updated": "2026-12-30T13:21:15.059269+00:00",
-  "events": [
-    {
-      "time": "2026-12-30T14:00:00-05:00",
-      "title": "FOMC Meeting Minutes",
-      "impact": "high",
-      "currency": "USD"
-    }
-  ]
+  "updated": "2026-12-30T23:03:55.144309+00:00",
+  "events": []
 }
